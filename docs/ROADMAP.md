@@ -95,7 +95,7 @@ running one script, and a writeup you could hand to an interviewer.**
 - [x] Error types replacing panics (D24). `clippy` clean.
 - [x] README results table. `docs/WRITEUP.md` — what was hard, what you got wrong,
       what you'd do differently. **Include the negative results.**
-- [ ] A 60-second screen recording (`scripts/demo.sh` + `docs/readme/demo.tape` ready). Prompt in, constrained JSON out, live.
+- [x] A 60-second screen recording (`scripts/demo.sh` + `docs/readme/demo.tape`, recorded to the committed `docs/readme/demo.gif`). Prompt in, constrained JSON out, live.
 
 **The trap:** running out of time and skipping the writeup. The writeup is the part
 that converts the work into a job. Protect week 4 by cutting week 2 and 3 scope, not
