@@ -176,3 +176,51 @@ fn out_of_range_token_id_panics_with_a_clear_message() {
     );
     model.forward_cached(&[999_999_999], &mut cache, None);
 }
+
+/// `forward_cached_last` must return exactly the last row `forward_cached` would,
+/// bit for bit: it exists only to skip computing the other rows.
+#[test]
+fn last_only_logits_are_bit_identical_to_the_last_row_of_the_full_output() {
+    let Some(model) = load() else { return };
+    let cfg = &model.config;
+    let prompt: Vec<u32> = vec![785, 6722, 315, 9625, 374];
+    let mk = || {
+        KvCache::new(
+            cfg.num_hidden_layers,
+            cfg.num_key_value_heads,
+            cfg.head_dim(),
+            prompt.len() + 2,
+        )
+    };
+
+    let (mut a, mut b) = (mk(), mk());
+    let full = model.forward_cached(&prompt, &mut a, None);
+    let last = model.forward_cached_last(&prompt, &mut b);
+
+    assert_eq!(
+        last.shape()[0],
+        1,
+        "expected a single row, got {:?}",
+        last.shape()
+    );
+    let want = last_row(&full);
+    assert_eq!(last.data().len(), want.len());
+    assert!(
+        last.data()
+            .iter()
+            .zip(&want)
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "last-only logits differ from the last row of the full output"
+    );
+    // The cache must end up in the same state either way.
+    assert_eq!(a.len(), b.len());
+
+    // And a single-token call (decode) takes the seq == 1 path unchanged.
+    let next = model::sampling::argmax(&want).unwrap();
+    let full1 = model.forward_cached(&[next], &mut a, None);
+    let last1 = model.forward_cached_last(&[next], &mut b);
+    assert_eq!(
+        full1.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        last1.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}

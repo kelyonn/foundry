@@ -146,7 +146,21 @@ per-row; F16 vs our f32 weights (half the bytes). The honest summary: ~3.8× beh
 Negative result worth keeping: f32 decode did not improve (1.04×) — it streams ~2 GB of
 weights per token and is bound by that, not by the dot product. int8 decode improved 3×
 because it moves a quarter of the bytes. Prefill is now flat at ~96 tok/s for both,
-suggesting the remaining cost is elsewhere (attention is scalar, O(seq²); unprofiled).
+suggesting the remaining cost is elsewhere. Reading the code afterwards found two
+things (not a profiler run): attention was single-threaded, and prefill projected every
+prompt position through the 151,936-row output matrix. Both are fixed in D26 and D27.
+
+> **Numbers in this file and the README were measured before D26/D27 and are stale for
+> prefill** (decode is unchanged). They have not been re-measured: the machine was
+> saturated by an unrelated process (load average 60–140) when this was written, and a
+> run under that load is not quotable (llama.cpp's own decode read 1.4 tok/s against
+> 26.8 here). Re-run `./scripts/bench.sh` on an idle machine before quoting any
+> throughput number. An interleaved old-vs-new A/B under identical load showed prefill
+> moving the right way (~1.4–1.6×); that is a direction, not a result.
+>
+> Also fixed: `bench` printed the *fastest* run under "p95" and the *slowest* under
+> "best" for tok/s rows (both columns came from one ascending sort). p95 now means the
+> slow tail for every row.
 
 ### Memory
 

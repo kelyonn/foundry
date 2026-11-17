@@ -104,6 +104,8 @@ Apple M5, 10 cores, 16 GB, rustc 1.97.1 `--release`. Ten timed runs after three 
 | Peak RSS | 3,555 MB | 2,387 MB |
 | Perplexity change (wikitext-2, 767 tokens) | | **+0.10%** |
 
+> Prefill and decode rows predate [D26](docs/DECISIONS.md) (parallel attention) and [D27](docs/DECISIONS.md) (last-row logits) and are pending a re-run on an idle machine; parity, memory, perplexity and the constrained-vs-prompted counts below were re-verified after them.
+
 **Constrained vs. prompted-only JSON** — same model, same chat prompt (schema included in the text), 100 generations each over four schemas, temperature 0.7, judged by `serde_json` and an independent schema checker (`json_compare`):
 
 | | prompted-only | constrained |

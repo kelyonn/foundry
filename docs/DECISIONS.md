@@ -525,5 +525,83 @@ through the CLI).
 
 ---
 
-### D25 — *(next decision goes here)*
+### D25 — int8 is gated on the next-token distribution, not per activation; `parity` defaults to the f64 oracle
+**decided** — 2026-11-17
+
+Two ways `parity` was reporting FAIL on a healthy build:
+
+1. **Default fixtures were the f32 dump.** The 5e-5 gate is calibrated against the
+   float64 oracle (torch's own f32 path is ~1.5e-5 off the exact answer on the
+   logits). Against the f32 dump the run reports 1.5e-5 and trips at layer 21. The
+   default is now `tests/fixtures/qwen05b_f64` (f32 only as a labelled fallback).
+2. **`--int8` used a 5% per-activation gate** and failed from `layer07.down_proj` on,
+   37 rows by the end, while argmax agreed and perplexity moved +0.10%. "Max error /
+   max|ref| of this tensor" blames small tensors for noise sized by the residual
+   stream, and the error is inherited downstream, so the first failing row is not a
+   root cause. What int8 must preserve is the next-token distribution.
+
+int8 now gates on (a) argmax agreement at every prompt position, (b) mean KL(ref ‖
+ours) over positions 1.. ≤ 5e-2, (c) KL at position 0 ≤ 1.0. Measured on the 5-token
+fixture: 5.9e-3 (positions 1..) and 2.0e-1 (position 0). Position 0 is the outlier by
+~35×; the hypothesis is that the first token is the attention sink carrying the massive
+activations — **not verified**. The thresholds are loose bounds meant to catch a broken
+quantizer (KL ≥ 1 everywhere), not tracking rounding noise. The per-layer table still
+prints, ungated.
+
+Caveat: five positions is a small sample for a gate; perplexity (767 tokens) remains
+the real quality number.
+
+*Rejected:* raising the per-activation tolerance until it passed (a number picked to
+make the test pass, which `REL_TOL`'s comment explicitly refuses to be); dropping int8
+from `parity` (loses the only per-layer view of where quantization noise enters).
+
+---
+
+### D26 — Attention fans out over the pool for prefill; decode stays serial
+**decided** — 2026-11-17
+
+`attention` was the one hot loop still on a single thread: 14 heads in sequence, scalar
+f32, while every matmul used the pool and NEON. Prefill attention at 512 tokens is
+~11 GFLOP, small next to the matmuls, but serial on a 10-core machine it is a fixed
+cost the speedups elsewhere cannot touch.
+
+Now `attend` splits the work into (head, 16-row block) tasks and hands them to
+`pool::parallel_for` (14 × 32 = 448 tasks at seq 512, dynamically scheduled, so the
+causal imbalance — row `p` costs `p + 1` dots — evens out; one task per head would be
+14 tasks on 10 threads). `seq == 1` (decode) keeps the serial path: a single query row
+is cheaper than waking the pool.
+
+Arithmetic is untouched — each (head, row) runs the same loop in the same order — so
+the result is bit-identical. The test compares both paths against a frozen copy of the
+original loop, bitwise, over offsets and sequence lengths that hit partial blocks.
+Not done: NEON for the score/value dots (the `dot +=` chain is a serial dependency in
+the scalar code); that would change summation order and need its own parity pass.
+
+*Rejected:* one task per head (idle cores); `unsafe` shared writes into `out` (a
+per-task buffer plus a gather is the same pattern as `par_linear` and needs no
+`unsafe`).
+
+---
+
+### D27 — Generation computes logits for the last position only
+**decided** — 2026-11-17
+
+`forward_cached` projects every prompt position through the 151,936-row output matrix.
+At 512 tokens that is 512 × 151936 × 896 × 2 ≈ 139 GFLOP — the largest single matmul
+in the pass, roughly a quarter of all prefill FLOPs — and generation reads one row.
+
+Added `forward_cached_last` (returns `[1, vocab]`); `foundry`, `bench` and
+`json_compare` use it. `forward_cached` is unchanged for perplexity and parity, which
+need every row. Rows are independent, so the last row is bit-identical (tested).
+
+**This changes what "prefill tok/s" means in this repo**: numbers before this entry
+include the full output projection, numbers after do not. llama.cpp's `pp512` computes
+logits for the last token only, so the new figure is the more comparable one.
+
+*Rejected:* making `forward_cached` itself return one row (breaks perplexity, parity
+and the KV-cache tests, which read every row).
+
+---
+
+### D28 — *(next decision goes here)*
 **open**

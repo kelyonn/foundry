@@ -73,6 +73,30 @@ impl Model {
         cache: &mut KvCache,
         trace: Option<&mut Trace>,
     ) -> Tensor {
+        self.forward_impl(tokens, cache, trace, false)
+    }
+
+    /// Like [`forward_cached`](Self::forward_cached), but returns only the logits
+    /// of the **last** position, shape `[1, vocab]`.
+    ///
+    /// Generation samples from the last row and discards the rest, so computing the
+    /// other rows is pure waste: for a 512-token prefill the full output projection
+    /// is 512 x 151936 x 896 x 2 = 139 GFLOP, the single largest matmul in the
+    /// pass. Perplexity and parity need every row and keep using `forward_cached`.
+    ///
+    /// The row returned is bit-identical to the last row of `forward_cached`'s
+    /// output (tested), because each output row depends only on its own input row.
+    pub fn forward_cached_last(&self, tokens: &[u32], cache: &mut KvCache) -> Tensor {
+        self.forward_impl(tokens, cache, None, true)
+    }
+
+    fn forward_impl(
+        &self,
+        tokens: &[u32],
+        cache: &mut KvCache,
+        trace: Option<&mut Trace>,
+        last_only: bool,
+    ) -> Tensor {
         let cfg = &self.config;
         let seq = tokens.len();
         assert!(seq > 0, "cannot run an empty prompt");
@@ -143,6 +167,13 @@ impl Model {
 
         let x = rms_norm(&x, &self.weights.final_norm, cfg.rms_norm_eps);
         capture!("final_norm", &x);
+
+        // [seq, hidden] -> [1, hidden]: keep only the row generation will sample from.
+        let x = if last_only && seq > 1 {
+            Tensor::new(x.row(seq - 1).to_vec(), vec![1, hidden])
+        } else {
+            x
+        };
 
         // Output projection. With tied embeddings this is the embedding matrix
         // reused as [vocab, hidden] — exactly the [out, in] layout `linear` wants,
@@ -245,6 +276,9 @@ impl Model {
     /// `q` is the `seq` new queries; keys and values come from the cache, which
     /// already contains the history *and* the new tokens. Returns
     /// `[seq, n_q * head_dim]`, ready for `o_proj`.
+    ///
+    /// Decode (`seq == 1`) stays serial: one query row is ~150 kFLOP per head, less
+    /// than the cost of waking the pool. Prefill fans out across the pool.
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
@@ -257,53 +291,141 @@ impl Model {
         n_kv: usize,
         head_dim: usize,
     ) -> Tensor {
-        let group = n_q / n_kv;
-        let scale = 1.0 / (head_dim as f32).sqrt();
-        let total = offset + seq;
-        let mut out = vec![0.0f32; seq * n_q * head_dim];
+        attend(cache, layer, q, seq, offset, n_q, n_kv, head_dim, seq > 1)
+    }
+}
 
+/// Query rows per pool task. Causal rows cost `p + 1` key dots each, so later rows
+/// are dearer; 16-row blocks over `n_q` heads give hundreds of small tasks for a
+/// 512-token prefill, and the pool hands them out dynamically, so the imbalance
+/// evens out. (One task per head would be 14 tasks on 10 threads: two rounds, the
+/// second mostly idle.)
+const ATTN_ROWS_PER_TASK: usize = 16;
+
+/// Causal GQA over the cache. `parallel` only changes *who* computes each
+/// (head, row) pair, never the arithmetic, so both paths are bit-identical
+/// (tested against a frozen copy of the original serial loop).
+#[allow(clippy::too_many_arguments)]
+fn attend(
+    cache: &KvCache,
+    layer: usize,
+    q: &[Vec<f32>],
+    seq: usize,
+    offset: usize,
+    n_q: usize,
+    n_kv: usize,
+    head_dim: usize,
+    parallel: bool,
+) -> Tensor {
+    let group = n_q / n_kv;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let total = offset + seq;
+    let width = n_q * head_dim;
+    let mut out = vec![0.0f32; seq * width];
+
+    // The GQA mapping. `h / group`, not `h % n_kv` — with 14 heads and 2 KV heads,
+    // `/` gives heads 0–6 → KV 0 and 7–13 → KV 1, while `%` would interleave them.
+    // Both "work" dimensionally and produce fluent output; only one is right.
+    // docs/ARCHITECTURE.md flags this as the worst available failure mode.
+    let kv_of = |h: usize| h / group;
+
+    if !parallel {
         for (h, q_head) in q.iter().enumerate().take(n_q) {
-            // The GQA mapping. `h / group`, not `h % n_kv` — with 14 heads and 2
-            // KV heads, `/` gives heads 0–6 → KV 0 and 7–13 → KV 1, while `%`
-            // would interleave them. Both "work" dimensionally and produce fluent
-            // output; only one is right. docs/ARCHITECTURE.md flags this as the
-            // worst available failure mode for exactly that reason.
-            let kv = h / group;
-            let keys = cache.keys(layer, kv, total);
-            let values = cache.values(layer, kv, total);
+            let keys = cache.keys(layer, kv_of(h), total);
+            let values = cache.values(layer, kv_of(h), total);
+            let rows = attend_rows(keys, values, q_head, 0, seq, offset, head_dim, scale);
+            scatter(&mut out, &rows, h, 0, seq, width, head_dim);
+        }
+        return Tensor::new(out, vec![seq, width]);
+    }
 
-            for i in 0..seq {
-                // Absolute position of this query. During decode `offset` is the
-                // history length and `i` is 0, so `p` is the real position — this
-                // is what makes one-token-at-a-time attend over everything.
-                let p = offset + i;
+    let blocks = seq.div_ceil(ATTN_ROWS_PER_TASK);
+    // One private result per task; each mutex is locked once, by its own task, so
+    // it is uncontended — it only hands `&mut` to a `Fn` (same pattern as ops.rs).
+    let results: Vec<std::sync::Mutex<Vec<f32>>> = (0..n_q * blocks)
+        .map(|_| std::sync::Mutex::new(Vec::new()))
+        .collect();
+    tensor::pool::parallel_for(n_q * blocks, &|t| {
+        let (h, blk) = (t / blocks, t % blocks);
+        let (r0, r1) = (
+            blk * ATTN_ROWS_PER_TASK,
+            ((blk + 1) * ATTN_ROWS_PER_TASK).min(seq),
+        );
+        let keys = cache.keys(layer, kv_of(h), total);
+        let values = cache.values(layer, kv_of(h), total);
+        *results[t].lock().unwrap() =
+            attend_rows(keys, values, &q[h], r0, r1, offset, head_dim, scale);
+    });
+    for (t, res) in results.iter().enumerate() {
+        let (h, blk) = (t / blocks, t % blocks);
+        let (r0, r1) = (
+            blk * ATTN_ROWS_PER_TASK,
+            ((blk + 1) * ATTN_ROWS_PER_TASK).min(seq),
+        );
+        scatter(&mut out, &res.lock().unwrap(), h, r0, r1, width, head_dim);
+    }
+    Tensor::new(out, vec![seq, width])
+}
 
-                // Causal masking by *not computing* positions after `p`, rather
-                // than computing them and adding -inf. Cheaper, and there is no
-                // masked value left around to leak through as a NaN.
-                let mut scores = vec![0.0f32; p + 1];
-                let qi = &q_head[i * head_dim..(i + 1) * head_dim];
-                for (j, score) in scores.iter_mut().enumerate() {
-                    let kj = &keys[j * head_dim..(j + 1) * head_dim];
-                    let mut dot = 0.0f32;
-                    for d in 0..head_dim {
-                        dot += qi[d] * kj[d];
-                    }
-                    *score = dot * scale;
-                }
-                softmax_rows(&mut scores, p + 1);
+/// Attention output for one head over query rows `[r0, r1)`: `[(r1 - r0), head_dim]`.
+#[allow(clippy::too_many_arguments)]
+fn attend_rows(
+    keys: &[f32],
+    values: &[f32],
+    q_head: &[f32],
+    r0: usize,
+    r1: usize,
+    offset: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; (r1 - r0) * head_dim];
+    for i in r0..r1 {
+        // Absolute position of this query. During decode `offset` is the history
+        // length and `i` is 0, so `p` is the real position — this is what makes
+        // one-token-at-a-time attend over everything.
+        let p = offset + i;
 
-                for (j, &w) in scores.iter().enumerate() {
-                    let vj = &values[j * head_dim..(j + 1) * head_dim];
-                    let base = i * (n_q * head_dim) + h * head_dim;
-                    for d in 0..head_dim {
-                        out[base + d] += w * vj[d];
-                    }
-                }
+        // Causal masking by *not computing* positions after `p`, rather than
+        // computing them and adding -inf. Cheaper, and there is no masked value
+        // left around to leak through as a NaN.
+        let mut scores = vec![0.0f32; p + 1];
+        let qi = &q_head[i * head_dim..(i + 1) * head_dim];
+        for (j, score) in scores.iter_mut().enumerate() {
+            let kj = &keys[j * head_dim..(j + 1) * head_dim];
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                dot += qi[d] * kj[d];
+            }
+            *score = dot * scale;
+        }
+        softmax_rows(&mut scores, p + 1);
+
+        let base = (i - r0) * head_dim;
+        for (j, &w) in scores.iter().enumerate() {
+            let vj = &values[j * head_dim..(j + 1) * head_dim];
+            for d in 0..head_dim {
+                out[base + d] += w * vj[d];
             }
         }
+    }
+    out
+}
 
-        Tensor::new(out, vec![seq, n_q * head_dim])
+/// Copy one head's rows `[r0, r1)` into the `[seq, n_q * head_dim]` output.
+fn scatter(
+    out: &mut [f32],
+    rows: &[f32],
+    h: usize,
+    r0: usize,
+    r1: usize,
+    width: usize,
+    head_dim: usize,
+) {
+    for i in r0..r1 {
+        let dst = i * width + h * head_dim;
+        let src = (i - r0) * head_dim;
+        out[dst..dst + head_dim].copy_from_slice(&rows[src..src + head_dim]);
     }
 }
 
@@ -406,6 +528,112 @@ fn apply_rope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frozen copy of the original single-threaded attention loop, kept verbatim as
+    /// the oracle for the parallel path. Do not "improve" it.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_reference(
+        cache: &KvCache,
+        layer: usize,
+        q: &[Vec<f32>],
+        seq: usize,
+        offset: usize,
+        n_q: usize,
+        n_kv: usize,
+        head_dim: usize,
+    ) -> Vec<f32> {
+        let group = n_q / n_kv;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let total = offset + seq;
+        let mut out = vec![0.0f32; seq * n_q * head_dim];
+        for (h, q_head) in q.iter().enumerate().take(n_q) {
+            let kv = h / group;
+            let keys = cache.keys(layer, kv, total);
+            let values = cache.values(layer, kv, total);
+            for i in 0..seq {
+                let p = offset + i;
+                let mut scores = vec![0.0f32; p + 1];
+                let qi = &q_head[i * head_dim..(i + 1) * head_dim];
+                for (j, score) in scores.iter_mut().enumerate() {
+                    let kj = &keys[j * head_dim..(j + 1) * head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += qi[d] * kj[d];
+                    }
+                    *score = dot * scale;
+                }
+                softmax_rows(&mut scores, p + 1);
+                for (j, &w) in scores.iter().enumerate() {
+                    let vj = &values[j * head_dim..(j + 1) * head_dim];
+                    let base = i * (n_q * head_dim) + h * head_dim;
+                    for d in 0..head_dim {
+                        out[base + d] += w * vj[d];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Deterministic pseudo-random floats in about [-1, 1); no `rand` dependency.
+    fn fill(n: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(2654435761).wrapping_add(1);
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 8) as f32 / (1 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_attention_is_bit_identical_to_the_original_serial_loop() {
+        // 14 query heads / 2 KV heads like Qwen2.5-0.5B; head_dim shrunk to 16.
+        let (n_q, n_kv, head_dim) = (14, 2, 16);
+        // seq values chosen to hit: one partial block, exact multiple of the block
+        // size, and several blocks with a ragged tail; offsets 0 and >0.
+        for &(offset, seq) in &[(0, 1), (0, 5), (0, 16), (0, 37), (5, 33), (40, 17)] {
+            let total = offset + seq;
+            let mut cache = KvCache::new(1, n_kv, head_dim, total);
+            // Write history, commit it, then the new tokens, like forward_cached.
+            if offset > 0 {
+                let k: Vec<Vec<f32>> = (0..n_kv)
+                    .map(|h| fill(offset * head_dim, 10 + h as u32))
+                    .collect();
+                let v: Vec<Vec<f32>> = (0..n_kv)
+                    .map(|h| fill(offset * head_dim, 20 + h as u32))
+                    .collect();
+                cache.append_layer(0, &k, &v);
+                cache.advance(offset).unwrap();
+            }
+            let k: Vec<Vec<f32>> = (0..n_kv)
+                .map(|h| fill(seq * head_dim, 30 + h as u32))
+                .collect();
+            let v: Vec<Vec<f32>> = (0..n_kv)
+                .map(|h| fill(seq * head_dim, 40 + h as u32))
+                .collect();
+            cache.append_layer(0, &k, &v);
+            let q: Vec<Vec<f32>> = (0..n_q)
+                .map(|h| fill(seq * head_dim, 50 + h as u32))
+                .collect();
+
+            let want = attention_reference(&cache, 0, &q, seq, offset, n_q, n_kv, head_dim);
+            for parallel in [false, true] {
+                let got = attend(&cache, 0, &q, seq, offset, n_q, n_kv, head_dim, parallel);
+                assert_eq!(got.shape(), &[seq, n_q * head_dim]);
+                let same = got
+                    .data()
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(
+                    same,
+                    "attend(parallel={parallel}) differs from the serial reference \
+                     at offset={offset} seq={seq}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn rope_at_position_zero_is_the_identity() {

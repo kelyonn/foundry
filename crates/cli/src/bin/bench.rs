@@ -18,24 +18,35 @@ const WARMUP: usize = 3;
 
 struct Stats {
     median: f64,
+    /// 95th-percentile *badness*: the slow tail. For a time that is the 95th
+    /// percentile; for a throughput it is the 5th percentile (the slow tail again).
     p95: f64,
-    min: f64,
+    /// The single best run.
+    best: f64,
     n: usize,
 }
 
-/// Median and p95 of the *timed* runs, warmup already discarded.
-fn summarise(mut samples: Vec<f64>) -> Stats {
+/// Median, slow-tail p95 and best of the *timed* runs, warmup already discarded.
+///
+/// `higher_is_better` is true for tok/s and false for times. Before this flag the
+/// tok/s rows printed the *fastest* run under "p95" and the *slowest* under "best",
+/// because both columns were read from a plain ascending sort.
+fn summarise(mut samples: Vec<f64>, higher_is_better: bool) -> Stats {
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n = samples.len();
-    // Nearest-rank p95: the smallest value at or above 95% of the data. For
-    // n = 10 that is the 10th sample, i.e. the worst — which is honest for a
-    // sample this small, and worth saying out loud rather than interpolating
-    // to a friendlier number.
-    let p95_idx = ((n as f64 * 0.95).ceil() as usize).clamp(1, n) - 1;
+    // Nearest-rank, on the slow tail. For n = 10 that is the single worst run --
+    // honest for a sample this small, and worth saying out loud rather than
+    // interpolating to a friendlier number.
+    let rank = ((n as f64 * 0.95).ceil() as usize).clamp(1, n) - 1;
+    let (p95, best) = if higher_is_better {
+        (samples[n - 1 - rank], samples[n - 1])
+    } else {
+        (samples[rank], samples[0])
+    };
     Stats {
         median: samples[n / 2],
-        p95: samples[p95_idx],
-        min: samples[0],
+        p95,
+        best,
         n,
     }
 }
@@ -164,15 +175,15 @@ fn main() {
             prompt_tokens + decode_tokens + 1,
         );
         let t = Instant::now();
-        let _ = model.forward_cached(&prompt, &mut cache, None);
+        let _ = model.forward_cached_last(&prompt, &mut cache);
         let dt = t.elapsed();
         if run >= WARMUP {
             prefill_samples.push(prompt_tokens as f64 / dt.as_secs_f64());
             ttft_samples.push(dt.as_secs_f64() * 1000.0);
         }
     }
-    let prefill = summarise(prefill_samples);
-    let ttft = summarise(ttft_samples);
+    let prefill = summarise(prefill_samples, true);
+    let ttft = summarise(ttft_samples, false);
 
     // ---- decode ----------------------------------------------------------
     let mut decode_samples = Vec::new();
@@ -183,7 +194,7 @@ fn main() {
             cfg.head_dim(),
             prompt_tokens + decode_tokens + 1,
         );
-        let mut logits = model.forward_cached(&prompt, &mut cache, None);
+        let mut logits = model.forward_cached_last(&prompt, &mut cache);
         let mut sampler = Sampler::new(SamplingConfig::greedy(), 1);
         let width = logits.shape()[logits.shape().len() - 1];
 
@@ -198,7 +209,7 @@ fn main() {
             if !cache.has_room_for(1) {
                 break;
             }
-            logits = model.forward_cached(&[next], &mut cache, None);
+            logits = model.forward_cached_last(&[next], &mut cache);
             produced += 1;
         }
         let dt = t.elapsed();
@@ -206,7 +217,7 @@ fn main() {
             decode_samples.push(produced as f64 / dt.as_secs_f64());
         }
     }
-    let decode = summarise(decode_samples);
+    let decode = summarise(decode_samples, true);
 
     // ---- KV cache footprint ---------------------------------------------
     let kv_4096 = KvCache::new(
@@ -223,15 +234,15 @@ fn main() {
     println!("{}", "-".repeat(62));
     println!(
         "{:<28} {:>10.2} {:>10.2} {:>10.2}",
-        "prefill tok/s", prefill.median, prefill.p95, prefill.min
+        "prefill tok/s", prefill.median, prefill.p95, prefill.best
     );
     println!(
         "{:<28} {:>10.2} {:>10.2} {:>10.2}",
-        "decode tok/s", decode.median, decode.p95, decode.min
+        "decode tok/s", decode.median, decode.p95, decode.best
     );
     println!(
         "{:<28} {:>10.1} {:>10.1} {:>10.1}",
-        "time to first token (ms)", ttft.median, ttft.p95, ttft.min
+        "time to first token (ms)", ttft.median, ttft.p95, ttft.best
     );
     println!();
     println!(
@@ -248,7 +259,7 @@ fn main() {
     );
     println!();
     println!(
-        "note: p95 over n={} is the nearest-rank value, i.e. effectively the worst run.",
+        "note: p95 is the slow tail (worst for time, slowest for tok/s); over n={} it is nearest-rank, i.e. effectively the worst run.",
         prefill.n
     );
     let _ = Duration::from_secs(0);

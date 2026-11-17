@@ -241,7 +241,7 @@ fn run() -> Result<(), CliError> {
 
     // ---- prefill ---------------------------------------------------------
     let t_prefill = std::time::Instant::now();
-    let mut logits = model.forward_cached(&prompt_ids, &mut cache, None);
+    let mut logits = model.forward_cached_last(&prompt_ids, &mut cache);
     let prefill_time = t_prefill.elapsed();
 
     if !args.chat && args.schema.is_none() {
@@ -296,7 +296,7 @@ fn run() -> Result<(), CliError> {
             eprintln!("\n(KV cache full)");
             break;
         }
-        logits = model.forward_cached(&[next], &mut cache, None);
+        logits = model.forward_cached_last(&[next], &mut cache);
         decode_steps += 1;
     }
     let decode_time = t_decode.elapsed();

@@ -259,7 +259,7 @@ fn main() {
                 ConstrainedDecoder::new(&gr.dfa, &vocab, ix)
             });
 
-            let mut logits = model.forward_cached(&ids, &mut cache, None);
+            let mut logits = model.forward_cached_last(&ids, &mut cache);
             let width = logits.shape()[logits.shape().len() - 1];
             let mut out: Vec<u32> = Vec::new();
             let mut truncated = true;
@@ -293,7 +293,7 @@ fn main() {
                     break;
                 }
                 out.push(next);
-                logits = model.forward_cached(&[next], &mut cache, None);
+                logits = model.forward_cached_last(&[next], &mut cache);
                 steps += 1;
             }
             let elapsed = t0.elapsed();
