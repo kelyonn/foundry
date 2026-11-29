@@ -440,21 +440,17 @@ number-picking this project's testing philosophy exists to rule out.
 
 ---
 
-### D21 — The quiz-gated loop is waived for the final push
+### D21 — The quiz gate was not run for the final push
 **decided** — 2026-11-17
 
-Kalyan asked for the remaining work (SIMD, llama.cpp comparison, typed errors,
-writeup, demo) to be finished end to end without being kept in the loop, and said
-to skip the "I write, you review" step. D10's per-module quiz gate and
-`QUIZ_LOG.md` entries are therefore **not** run for the modules touched here
-(thread pool, NEON kernels, error types). The substitute is `docs/explainers/`:
-one interview-oriented explainer per module with worked shape/size calculations
-and likely questions. That is study material, not proof of understanding — the
-non-negotiable line in CLAUDE.md (he must be able to answer unaided) still stands
-and the spot-check before any interview is still owed.
+The remaining work (SIMD, the llama.cpp comparison, typed errors, the writeup and
+the demo) was finished in one push without D10's per-module quiz. The modules it
+touched (thread pool, NEON kernels, error types) have no `QUIZ_LOG.md` entries.
+`docs/explainers/` holds one interview-oriented explainer per module, with worked
+shape and size calculations and likely questions; it is study material, not
+evidence that the quiz was passed.
 
-*Rejected:* quietly marking modules as quizzed, or leaving the QUIZ_LOG implying
-these were gated.
+*Rejected:* marking modules as quizzed that were not.
 
 ---
 
@@ -463,8 +459,7 @@ these were gated.
 
 `crates/tensor/src/pool.rs`: std-only pool (mutex + condvar, caller participates,
 submissions serialised, task panics propagated after all tasks finish). Replaces
-the per-matmul thread spawns that CLAUDE.md flagged as the known decode
-inefficiency. Same column split as D16, so output is unchanged: parity stayed at
+the per-matmul thread spawns, the known decode inefficiency. Same column split as D16, so output is unchanged: parity stayed at
 exactly 1.482e-6 after this change alone (before the SIMD work).
 The lifetime-erased closure pointer is the one `unsafe` here; the invariant is
 documented at `Job` (caller blocks until `finished == total`).

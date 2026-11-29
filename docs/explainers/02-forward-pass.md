@@ -65,7 +65,7 @@ about 1 GFLOP of work (arithmetic intensity ≈ 0.5 FLOP/byte).
 f64 HuggingFace reference (`scripts/dump_reference.py --dtype float64`): final logits
 relative error **1.78e-6** after the NEON work (1.48e-6 with the scalar kernel); argmax
 agrees. The harness is what localised the divergences found while bringing the forward pass up
-(CLAUDE.md summarises them; D17 and D18 hold the numerics reasoning) — read those before
+(D17 and D18 hold the numerics reasoning) — read those before
 touching the forward pass.
 
 ## Questions
