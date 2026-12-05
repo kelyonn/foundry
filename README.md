@@ -98,13 +98,13 @@ Apple M5, 10 cores, 16 GB, rustc 1.97.1 `--release`. Ten timed runs after three 
 |---|---|---|
 | Logit parity vs. HuggingFace (relative) | **1.78e-6** | |
 | Tokenizer ID parity | **42 / 42** | |
-| Prefill (tok/s) | 95.8 | 96.2 |
-| Decode (tok/s) | 21.0 | 40.8 |
+| Prefill (tok/s) | 157.3 | 153.8 |
+| Decode (tok/s) | 21.5 | 43.4 |
 | Weights in memory | 1,884.6 MB | **473.1 MB** (3.98× smaller) |
-| Peak RSS | 3,555 MB | 2,387 MB |
+| Peak RSS | 2,970 MB | 2,078 MB |
 | Perplexity change (wikitext-2, 59,941 tokens) | | **−0.01%** |
 
-> Prefill and decode rows predate [D26](docs/DECISIONS.md) (parallel attention) and [D27](docs/DECISIONS.md) (last-row logits) and are pending a re-run on an idle machine; parity, memory, perplexity and the constrained-vs-prompted counts below were re-verified after them. A 5 Dec re-run of `bench.sh` was discarded: the Mac was under heavy load from other jobs (f32 decode p95 was a third of its median), so it fails the idle-machine rule.
+> Prefill, decode and peak RSS were re-run on 6 Dec 2026 on an idle Mac (load 1.4; p95 within 5% of the median), after D26 and D27. The llama.cpp comparison in `docs/BENCHMARKS.md` predates that re-run and has not been repeated.
 
 **Constrained vs. prompted-only JSON** — same model, same chat prompt (schema included in the text), 100 generations each over four schemas, temperature 0.7, judged by `serde_json` and an independent schema checker (`json_compare`):
 

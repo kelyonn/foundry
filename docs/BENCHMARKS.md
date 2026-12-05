@@ -124,11 +124,13 @@ own spread is large (see ± below), so differences under ~10% are not claims.
 
 ### Throughput (medians)
 
+Foundry columns: 6 Dec 2026, idle machine (load 1.4), `target/release/bench` with `bench.sh`'s settings (512 → 128, 10 runs), f32 and int8 run separately. The llama.cpp columns are from the earlier full `bench.sh` run and were not repeated, so the ratios against llama.cpp are stale.
+
 | Metric | Foundry f32 | Foundry int8 | llama.cpp F16 | llama.cpp Q8_0 |
 |---|---|---|---|---|
-| Prefill (tok/s), 512-token prompt | 95.8 (p95 97.4) | 96.2 (p95 96.9) | 362 ± 45 | 771 ± 45 |
-| Decode (tok/s), 128 tokens | 21.0 (p95 21.6) | 40.8 (p95 43.0) | 26.8 ± 2.3 | 87.2 ± 2.0 |
-| Time to first token (ms) | 5,346 | 5,367 | — | — |
+| Prefill (tok/s), 512-token prompt | 157.3 (p95 153.7) | 153.8 (p95 146.9) | 362 ± 45 | 771 ± 45 |
+| Decode (tok/s), 128 tokens | 21.5 (p95 20.5) | 43.4 (p95 43.1) | 26.8 ± 2.3 | 87.2 ± 2.0 |
+| Time to first token (ms) | 3,258 | 3,346 | — | — |
 
 llama.cpp: Homebrew build (backend string `BLAS,MTL`), official Qwen2.5-0.5B-Instruct
 GGUFs, `-ngl 0 -t 10 -r 10`, mean ± sd as `llama-bench` reports. **Not like-for-like:**
