@@ -16,6 +16,7 @@ Output:
 """
 
 import pathlib
+import sys
 
 from datasets import load_dataset
 
@@ -24,7 +25,10 @@ from datasets import load_dataset
 # corpus is small, but there's no reason to commit more of it than is used).
 MIN_CHARS = 8000
 
-out = pathlib.Path("tests/fixtures/wikitext2_test.txt")
+FULL = "--full" in sys.argv  # whole test split, for the long perplexity run
+if FULL:
+    MIN_CHARS = 10**9
+out = pathlib.Path("tests/fixtures/wikitext2_test_full.txt" if FULL else "tests/fixtures/wikitext2_test.txt")
 out.parent.mkdir(parents=True, exist_ok=True)
 
 print("loading wikitext-2-raw-v1 (test split) from the HF Hub ...")

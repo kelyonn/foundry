@@ -38,3 +38,6 @@ CLAUDE.md
 .claude/
 docs/QUIZ_LOG.md
 docs/INTERVIEW.md
+
+# full wikitext-2 test split for D28 (fetched, 1.2 MB)
+tests/fixtures/wikitext2_test_full.txt

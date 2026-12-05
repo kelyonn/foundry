@@ -598,5 +598,19 @@ and the KV-cache tests, which read every row).
 
 ---
 
-### D28 — *(next decision goes here)*
+### D28 — Perplexity is scored in windows, so it can run on the whole test split
+The perplexity tool scored one contiguous sequence in a single forward pass, which capped
+the sample at what one KV cache and one logits matrix hold (767 tokens in the README).
+`--window N` now scores non-overlapping windows of N tokens, each with a fresh KV cache;
+the first token of each window is context only. Without `--window` the behaviour is
+unchanged (the 767-token numbers reproduce to four decimals). Result on 59,941 scored
+tokens, window 1,024: f32 16.5566, int8 16.5546, −0.01%.
+
+*Rejected:* a sliding window with overlap (more faithful to long-context perplexity, about
+2x the compute, and the quantisation delta is the quantity of interest, not the absolute
+value). Windows are non-overlapping so the f32 and int8 runs see exactly the same context.
+
+---
+
+### D29 — *(next decision goes here)*
 **open**

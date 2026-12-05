@@ -102,9 +102,9 @@ Apple M5, 10 cores, 16 GB, rustc 1.97.1 `--release`. Ten timed runs after three 
 | Decode (tok/s) | 21.0 | 40.8 |
 | Weights in memory | 1,884.6 MB | **473.1 MB** (3.98× smaller) |
 | Peak RSS | 3,555 MB | 2,387 MB |
-| Perplexity change (wikitext-2, 767 tokens) | | **+0.10%** |
+| Perplexity change (wikitext-2, 59,941 tokens) | | **−0.01%** |
 
-> Prefill and decode rows predate [D26](docs/DECISIONS.md) (parallel attention) and [D27](docs/DECISIONS.md) (last-row logits) and are pending a re-run on an idle machine; parity, memory, perplexity and the constrained-vs-prompted counts below were re-verified after them.
+> Prefill and decode rows predate [D26](docs/DECISIONS.md) (parallel attention) and [D27](docs/DECISIONS.md) (last-row logits) and are pending a re-run on an idle machine; parity, memory, perplexity and the constrained-vs-prompted counts below were re-verified after them. A 5 Dec re-run of `bench.sh` was discarded: the Mac was under heavy load from other jobs (f32 decode p95 was a third of its median), so it fails the idle-machine rule.
 
 **Constrained vs. prompted-only JSON** — same model, same chat prompt (schema included in the text), 100 generations each over four schemas, temperature 0.7, judged by `serde_json` and an independent schema checker (`json_compare`):
 
@@ -155,10 +155,10 @@ Weight-only int8 still multiplies in f32, so every weight is widened and convert
 </details>
 
 <details>
-<summary><b>Why the perplexity sample is 767 tokens, not 256</b></summary>
+<summary><b>Why the perplexity sample is large, and what it read at 767 tokens</b></summary>
 <br>
 
-At 256 tokens the change read −0.17%, which would mean int8 beat f32. At 512 it read +0.11%, at 768 +0.10%. Below about 768 tokens even the sign is noise. The corpus is committed, so the result reproduces offline.
+At 256 tokens the change read −0.17%, which would mean int8 beat f32. At 512 it read +0.11%, at 768 +0.10%. Below about 768 tokens even the sign is noise. The 767-token slice is committed and reproduces offline. The headline row uses the whole wikitext-2 test split (59,941 scored tokens, 1,024-token windows, [D28](docs/DECISIONS.md)): f32 16.5566, int8 16.5546. At that size the sign is stable and the cost of int8 is indistinguishable from zero.
 
 </details>
 

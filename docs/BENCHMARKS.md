@@ -175,8 +175,13 @@ created while quantizing.
 
 ### Quantization quality
 
-wikitext-2 test slice, 767 scored tokens: f32 perplexity 9.2710, int8 9.2798, **+0.10%**
-(`cargo run --release -p cli --bin perplexity`).
+wikitext-2 test split, 59,941 scored tokens in non-overlapping 1,024-token windows (D28):
+f32 perplexity 16.5566, int8 16.5546, **−0.01%**. Reproduce with
+`python scripts/fetch_wikitext2.py --full` then
+`./target/release/perplexity --text tests/fixtures/wikitext2_test_full.txt --tokens 60000 --window 1024`.
+
+The committed 767-token slice, one window: f32 9.2710, int8 9.2798, +0.10%
+(`cargo run --release -p cli --bin perplexity`). Below roughly 768 tokens the sign is noise.
 
 ### Constrained decoding (`json_compare`, 100 generations per mode, temperature 0.7)
 

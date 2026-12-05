@@ -56,6 +56,16 @@ fn main() {
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(768);
 
+    // Scored in independent windows of this many tokens, each with a fresh KV cache.
+    // The default (0) is one window over the whole sequence, which is what every
+    // run before D28 did; longer corpora need a window (the model is not asked to
+    // attend over 50k tokens at once, and the logits for one window must fit in RAM).
+    let window: usize = argv
+        .windows(2)
+        .find(|w| w[0] == "--window")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(0);
+
     const WIKITEXT2: &str = "tests/fixtures/wikitext2_test.txt";
     let (text, corpus_label) = match &text_path {
         Some(p) => (
@@ -91,9 +101,18 @@ fn main() {
         "need at least two tokens to score a prediction"
     );
 
-    println!(
-        "corpus: {corpus_label} ({} tokens scored)",
+    let scored = if window == 0 || window >= tokens.len() {
         tokens.len() - 1
+    } else {
+        tokens
+            .chunks(window)
+            .filter(|c| c.len() >= 2)
+            .map(|c| c.len() - 1)
+            .sum()
+    };
+    println!(
+        "corpus: {corpus_label} ({scored} tokens scored, window {})",
+        if window == 0 { tokens.len() } else { window }
     );
     println!();
 
@@ -102,7 +121,7 @@ fn main() {
         let weights = cli::or_exit(Weights::load_with(&st, &cfg, int8));
         let bytes = weights.size_bytes();
         let model = Model::new(cfg.clone(), weights);
-        let ppl = perplexity(&model, &tokens);
+        let ppl = perplexity(&model, &tokens, window);
         results.push((int8, ppl, bytes));
         println!(
             "{:<6} perplexity {:>9.4}   weights {:>7.1} MB",
@@ -134,7 +153,27 @@ fn main() {
 ///
 /// One prefill over the whole sequence gives every position's logits at once, so
 /// this is a single forward pass rather than one per token.
-fn perplexity(model: &Model, tokens: &[u32]) -> f64 {
+fn perplexity(model: &Model, tokens: &[u32], window: usize) -> f64 {
+    if window == 0 || window >= tokens.len() {
+        let (nll, n) = window_nll(model, tokens);
+        return (nll / n as f64).exp();
+    }
+    // Non-overlapping windows: the first token of each window is context only, so
+    // every window scores `window - 1` predictions (the last may be shorter).
+    let (mut nll, mut n) = (0.0f64, 0usize);
+    for chunk in tokens.chunks(window) {
+        if chunk.len() < 2 {
+            continue;
+        }
+        let (w_nll, w_n) = window_nll(model, chunk);
+        nll += w_nll;
+        n += w_n;
+    }
+    (nll / n as f64).exp()
+}
+
+/// Summed negative log-likelihood and number of scored predictions for one window.
+fn window_nll(model: &Model, tokens: &[u32]) -> (f64, usize) {
     let cfg = &model.config;
     let mut cache = KvCache::new(
         cfg.num_hidden_layers,
@@ -162,7 +201,7 @@ fn perplexity(model: &Model, tokens: &[u32]) -> f64 {
         nll -= log_p;
     }
 
-    (nll / (tokens.len() - 1) as f64).exp()
+    (nll, tokens.len() - 1)
 }
 
 /// Used when no corpus file is given. Held-out-ish prose; it is *not* wikitext-2,
