@@ -672,7 +672,16 @@ Quality (measured): `parity --int8` mean KL over positions 1.. 8.119e-3 (D30: 5.
 gate 5e-2), position 0 KL 2.294e-1, 0/5 argmax flips. Perplexity, 767-token slice, int8:
 +0.26% with ACTQ vs +0.10% without (f32 9.2710, int8 9.2798, int8+ACTQ 9.2954). That slice
 is below the ~768-token point where D28 says the sign is noise, so this is indicative; the
-whole-test-split number needs `scripts/fetch_wikitext2.py --full` (a download).
+whole-test-split number is below.
+
+**Whole wikitext-2 test split** (59,941 scored tokens, window 1,024, D28's command), run
+after D29-D32: f32 16.5826; int8 16.5753 (-0.04%); int8+ACTQ 16.6045 (+0.13%). So ACTQ
+costs ~0.17 points of delta against weight-only int8, smaller than the slice suggested.
+Note the f32/int8 baselines moved from D28's 16.5566/16.5546: the 4x4 microkernels and
+the attention dot sum in a different order, so results are no longer bit-identical to
+D28. The int8-vs-f32 delta is still ~0. (The full split was fetched via the HF
+datasets-server JSON API with the script's own filtering, since `datasets` is not
+installed; the file is gitignored.)
 Speed, direction only (interleaved, same heavy background load, not quotable): ~245 vs
 ~160 int8 prefill tok/s (~1.5x over D30). Smaller than the `sdot` ratio suggests, which
 points at non-matmul prefill cost (attention, norms, activation quantization itself,
