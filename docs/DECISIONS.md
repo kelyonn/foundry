@@ -658,5 +658,34 @@ scales as in Q8_0 are the safer design) and needs its own decision.
 
 ---
 
-### D31 — *(next decision goes here)*
+### D31 — int8 activation quantization + `sdot` for prefill, opt-in (`FOUNDRY_ACTQ=1`)
+Activations are quantized per 32-element block (scale = max|block|/127, Q8_0-style) and
+multiplied against the int8 weights with integer dot products; per output the int32 block
+sums are scaled by the activation block scale in f32 and the per-row weight scale is
+applied at the end. Used only for `m >= 4`, `k % 32 == 0`, and when the CPU reports
+`dotprod`. Per-block, not per-row, because Qwen has massive activations (D25) that a
+row-wide scale would let crush everything else in the row.
+`vdotq_s32` is unstable on stable Rust (`stdarch_neon_dotprod`), so `sdot` is one inline
+`asm!` with its invariant documented at the call site. This is the only new `unsafe asm`.
+
+Quality (measured): `parity --int8` mean KL over positions 1.. 8.119e-3 (D30: 5.857e-3;
+gate 5e-2), position 0 KL 2.294e-1, 0/5 argmax flips. Perplexity, 767-token slice, int8:
++0.26% with ACTQ vs +0.10% without (f32 9.2710, int8 9.2798, int8+ACTQ 9.2954). That slice
+is below the ~768-token point where D28 says the sign is noise, so this is indicative; the
+whole-test-split number needs `scripts/fetch_wikitext2.py --full` (a download).
+Speed, direction only (interleaved, same heavy background load, not quotable): ~245 vs
+~160 int8 prefill tok/s (~1.5x over D30). Smaller than the `sdot` ratio suggests, which
+points at non-matmul prefill cost (attention, norms, activation quantization itself,
+scratch copies). Profile before optimizing further.
+
+**Off by default**: it trades +0.16 points of perplexity delta (small sample) for speed, and
+that is the user's call, not a silent default. `FOUNDRY_ACTQ` is unaffected by
+`FOUNDRY_NOMICRO`/`FOUNDRY_SCALAR` (both disable it).
+
+*Rejected:* per-row activation scales (outlier risk); i8mm `smmla` before measuring `sdot`
+(more complex layout, no evidence the matmul is still the bottleneck).
+
+---
+
+### D32 — *(next decision goes here)*
 **open**

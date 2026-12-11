@@ -126,7 +126,22 @@ pub fn linear_q(x: &Tensor, qw: &QTensor, bias: Option<&Tensor>) -> Tensor {
     assert_eq!(k, k_w, "inner dimensions disagree");
 
     let mut out = vec![0.0f32; m * n];
-    par_linear_q(x.data(), &qw.data, &qw.scales, m, n, k, &mut out);
+    #[cfg(target_arch = "aarch64")]
+    if m >= 4 && k.is_multiple_of(ACT_BLOCK) && actq_enabled() {
+        // Opt-in (D31): int8 activations, integer dot products.
+        let (xq, xs) = quantize_acts(x.data(), m, k);
+        par_cols(m, n, k, &mut out, &|lo, hi, o, on| {
+            dot_block_qq(&xq, &xs, &qw.data, &qw.scales, m, k, lo, hi, o, on)
+        });
+    } else {
+        par_cols(m, n, k, &mut out, &|lo, hi, o, on| {
+            dot_block_q(x.data(), &qw.data, &qw.scales, m, k, lo, hi, o, on)
+        });
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    par_cols(m, n, k, &mut out, &|lo, hi, o, on| {
+        dot_block_q(x.data(), &qw.data, &qw.scales, m, k, lo, hi, o, on)
+    });
 
     if let Some(b) = bias {
         let bd = b.data();
@@ -140,21 +155,16 @@ pub fn linear_q(x: &Tensor, qw: &QTensor, bias: Option<&Tensor>) -> Tensor {
     Tensor::new(out, vec![m, n])
 }
 
+type BlockFn<'a> = &'a (dyn Fn(usize, usize, &mut [f32], usize) + Sync);
+
 /// Threaded over output columns, mirroring `ops::par_linear`. Same reasoning:
 /// `m == 1` during decode, so splitting by rows would leave every thread idle.
-fn par_linear_q(
-    xd: &[f32],
-    wd: &[i8],
-    scales: &[f32],
-    m: usize,
-    n: usize,
-    k: usize,
-    out: &mut [f32],
-) {
+/// `block(lo, hi, out, out_n)` fills columns `[lo, hi)` into `out` (row stride `out_n`).
+fn par_cols(m: usize, n: usize, k: usize, out: &mut [f32], block: BlockFn) {
     let threads = crate::pool::threads().min(n).max(1);
 
     if threads == 1 || m * n * k < 1 << 16 {
-        dot_block_q(xd, wd, scales, m, k, 0, n, out, n);
+        block(0, n, out, n);
         return;
     }
 
@@ -177,7 +187,7 @@ fn par_linear_q(
             return;
         }
         let mut scratch = scratches[t].lock().unwrap();
-        dot_block_q(xd, wd, scales, m, k, lo, hi, &mut scratch, hi - lo);
+        block(lo, hi, &mut scratch, hi - lo);
     });
 
     for (t, scratch) in scratches.iter().enumerate() {
@@ -451,6 +461,201 @@ unsafe fn micro_q_4x4_neon(xp: *const f32, wp: *const i8, k: usize) -> [[f32; 4]
     out
 }
 
+/// Activation quantization block, as in llama.cpp's Q8_0. One scale per 32 elements of
+/// a row, not one per row: Qwen has a few massive activations (the attention sink,
+/// D25) and a per-row scale would crush every other element in that row.
+#[cfg(target_arch = "aarch64")]
+const ACT_BLOCK: usize = 32;
+
+/// `FOUNDRY_ACTQ=1` opts in (D31); off by default until the quality gates are
+/// recorded. Needs the dot-product extension (`sdot`) and the microkernel path.
+#[cfg(target_arch = "aarch64")]
+fn actq_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FOUNDRY_ACTQ").is_some()
+            && crate::ops::micro_enabled()
+            && std::arch::is_aarch64_feature_detected!("dotprod")
+    })
+}
+
+/// Symmetric per-block int8 quantization of `x [m, k]` (`k % 32 == 0`).
+/// Returns `(q [m, k], scales [m, k / 32])`; `scale = max|block| / 127`, and an
+/// all-zero block gets scale 1.0 so it round-trips to zeros (same rule as weights).
+#[cfg(target_arch = "aarch64")]
+pub fn quantize_acts(x: &[f32], m: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
+    assert!(k.is_multiple_of(ACT_BLOCK) && x.len() == m * k);
+    let nb = k / ACT_BLOCK;
+    let mut q = vec![0i8; m * k];
+    let mut s = vec![0.0f32; m * nb];
+    for i in 0..m {
+        for b in 0..nb {
+            let blk = &x[i * k + b * ACT_BLOCK..i * k + (b + 1) * ACT_BLOCK];
+            let max_abs = blk.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+            s[i * nb + b] = scale;
+            for (t, &v) in blk.iter().enumerate() {
+                q[i * k + b * ACT_BLOCK + t] = (v / scale).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    }
+    (q, s)
+}
+
+/// 4x4 tiles of the integer kernel; ragged edges use `dot_qq`.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn dot_block_qq(
+    xq: &[i8],
+    xs: &[f32],
+    wd: &[i8],
+    scales: &[f32],
+    m: usize,
+    k: usize,
+    j_lo: usize,
+    j_hi: usize,
+    out: &mut [f32],
+    out_n: usize,
+) {
+    const TILE_M: usize = 64;
+    let nb = k / ACT_BLOCK;
+    let mut i0 = 0;
+    while i0 < m {
+        let i1 = (i0 + TILE_M).min(m);
+        let mut j = j_lo;
+        while j < j_hi {
+            let jn = 4.min(j_hi - j);
+            let mut i = i0;
+            while i < i1 {
+                let rn = 4.min(i1 - i);
+                if rn == 4 && jn == 4 {
+                    // SAFETY: dotprod verified by `actq_enabled`; ranges are in bounds
+                    // (4 rows of k i8 / nb f32 for x, 4 rows of k i8 for w).
+                    let tile = unsafe {
+                        micro_qq_4x4(
+                            xq[i * k..(i + 4) * k].as_ptr(),
+                            xs[i * nb..(i + 4) * nb].as_ptr(),
+                            wd[j * k..(j + 4) * k].as_ptr(),
+                            k,
+                        )
+                    };
+                    for (r, row) in tile.iter().enumerate() {
+                        for (c, &v) in row.iter().enumerate() {
+                            out[(i + r) * out_n + (j + c - j_lo)] = v * scales[j + c];
+                        }
+                    }
+                } else {
+                    for r in 0..rn {
+                        for c in 0..jn {
+                            out[(i + r) * out_n + (j + c - j_lo)] = dot_qq(
+                                &xq[(i + r) * k..(i + r + 1) * k],
+                                &xs[(i + r) * nb..(i + r + 1) * nb],
+                                &wd[(j + c) * k..(j + c + 1) * k],
+                            ) * scales[j + c];
+                        }
+                    }
+                }
+                i += rn;
+            }
+            j += jn;
+        }
+        i0 = i1;
+    }
+}
+
+/// Unscaled (no weight scale) int8 x int8 dot with per-block activation scales.
+#[cfg(target_arch = "aarch64")]
+fn dot_qq(xq: &[i8], xs: &[f32], wq: &[i8]) -> f32 {
+    let mut acc = 0.0f32;
+    for (b, &s) in xs.iter().enumerate() {
+        let mut isum = 0i32;
+        for t in b * ACT_BLOCK..(b + 1) * ACT_BLOCK {
+            isum += xq[t] as i32 * wq[t] as i32;
+        }
+        acc += isum as f32 * s;
+    }
+    acc
+}
+
+/// `acc += dot4(a, b)`: each int32 lane gains the sum of 4 adjacent i8 products.
+///
+/// `vdotq_s32` is still behind an unstable feature (`stdarch_neon_dotprod`) on stable
+/// Rust, so this is the one instruction written as inline asm. The invariant: the CPU
+/// must implement the dot-product extension (callers check
+/// `is_aarch64_feature_detected!("dotprod")` in `actq_enabled`), and the asm touches
+/// only its three vector operands (`pure, nomem, nostack`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sdot(
+    acc: std::arch::aarch64::int32x4_t,
+    a: std::arch::aarch64::int8x16_t,
+    b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    let mut r = acc;
+    std::arch::asm!(
+        ".arch_extension dotprod",
+        "sdot {r:v}.4s, {a:v}.16b, {b:v}.16b",
+        r = inout(vreg) r,
+        a = in(vreg) a,
+        b = in(vreg) b,
+        options(pure, nomem, nostack),
+    );
+    r
+}
+
+/// 4 activation rows x 4 weight rows. Per 32-element block: 2 `sdot` per (r, c) into
+/// an int32x4, convert, and FMA by the activation block scale into a per-output f32
+/// vector; one horizontal add per output at the very end. x vectors (8 registers)
+/// stay resident while the 4 weight rows are streamed through.
+///
+/// # Safety
+/// Requires `dotprod`. `xq` points to `4 * k` i8 and `xs` to `4 * k / 32` f32 (rows
+/// contiguous), `wq` to `4 * k` i8; `k % 32 == 0`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn micro_qq_4x4(xq: *const i8, xs: *const f32, wq: *const i8, k: usize) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+    let nb = k / ACT_BLOCK;
+    let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+    for b in 0..nb {
+        let off = b * ACT_BLOCK;
+        // SAFETY: off + 32 <= k for each of the 4 rows.
+        let xa = [
+            vld1q_s8(xq.add(off)),
+            vld1q_s8(xq.add(k + off)),
+            vld1q_s8(xq.add(2 * k + off)),
+            vld1q_s8(xq.add(3 * k + off)),
+        ];
+        let xb = [
+            vld1q_s8(xq.add(off + 16)),
+            vld1q_s8(xq.add(k + off + 16)),
+            vld1q_s8(xq.add(2 * k + off + 16)),
+            vld1q_s8(xq.add(3 * k + off + 16)),
+        ];
+        let sc = [
+            *xs.add(b),
+            *xs.add(nb + b),
+            *xs.add(2 * nb + b),
+            *xs.add(3 * nb + b),
+        ];
+        for c in 0..4 {
+            let wa = vld1q_s8(wq.add(c * k + off));
+            let wb = vld1q_s8(wq.add(c * k + off + 16));
+            for (r, acc_r) in acc.iter_mut().enumerate() {
+                let v = sdot(sdot(vdupq_n_s32(0), xa[r], wa), xb[r], wb);
+                acc_r[c] = vfmaq_n_f32(acc_r[c], vcvtq_f32_s32(v), sc[r]);
+            }
+        }
+    }
+    let mut out = [[0.0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = vaddvq_f32(acc[r][c]);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,6 +704,71 @@ mod tests {
                         (got[i * n + j] as f64 - want).abs() <= 2e-5 * mag,
                         "m={m} n={n} k={k} i={i} j={j}: got {}, want {want}",
                         got[i * n + j]
+                    );
+                }
+            }
+        }
+    }
+
+    /// The integer kernel is exact in the integer part, so against a scalar
+    /// reference that does the *same* quantization it differs only by f32 summation
+    /// order; and against the f32-activation result it differs by the quantization
+    /// error, bounded here loosely (the real quality gate is KL + perplexity, D31).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn qq_kernel_matches_same_quantization_oracle_and_bounds_quant_error() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        let mut seed = 0x2468_ace1u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for &(m, n, k) in &[
+            (4usize, 4usize, 32usize),
+            (5, 7, 64),
+            (9, 6, 96),
+            (67, 13, 896),
+            (4, 9, 4864),
+        ] {
+            let mut x: Vec<f32> = (0..m * k)
+                .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            x[3] = 40.0; // an outlier, like the attention sink
+            let w: Vec<i8> = (0..n * k)
+                .map(|_| ((rnd() % 255) as i32 - 127) as i8)
+                .collect();
+            let scales: Vec<f32> = (0..n).map(|j| 0.01 + j as f32 * 0.001).collect();
+            let (xq, xs) = quantize_acts(&x, m, k);
+            let mut got = vec![0.0f32; m * n];
+            dot_block_qq(&xq, &xs, &w, &scales, m, k, 0, n, &mut got, n);
+            let nb = k / ACT_BLOCK;
+            for i in 0..m {
+                for j in 0..n {
+                    let same = dot_qq(
+                        &xq[i * k..(i + 1) * k],
+                        &xs[i * nb..(i + 1) * nb],
+                        &w[j * k..(j + 1) * k],
+                    ) * scales[j];
+                    let (mut exact, mut mag) = (0.0f64, 0.0f64);
+                    for t in 0..k {
+                        let p = x[i * k + t] as f64 * w[j * k + t] as f64;
+                        exact += p;
+                        mag += p.abs();
+                    }
+                    exact *= scales[j] as f64;
+                    mag = (mag * scales[j] as f64).max(1.0);
+                    let g = got[i * n + j];
+                    assert!(
+                        (g - same).abs() <= 1e-5 * mag as f32,
+                        "m={m} n={n} k={k} i={i} j={j}: got {g}, same-quant {same}"
+                    );
+                    assert!(
+                        (g as f64 - exact).abs() <= 2e-2 * mag,
+                        "m={m} n={n} k={k} i={i} j={j}: got {g}, exact {exact}"
                     );
                 }
             }
