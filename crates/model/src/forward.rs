@@ -393,11 +393,9 @@ fn attend_rows(
         let qi = &q_head[i * head_dim..(i + 1) * head_dim];
         for (j, score) in scores.iter_mut().enumerate() {
             let kj = &keys[j * head_dim..(j + 1) * head_dim];
-            let mut dot = 0.0f32;
-            for d in 0..head_dim {
-                dot += qi[d] * kj[d];
-            }
-            *score = dot * scale;
+            // NEON dot (D32): the scalar `dot += qi[d] * kj[d]` was one dependent
+            // f32 chain of `head_dim` adds per score.
+            *score = tensor::ops::dot(qi, kj) * scale;
         }
         softmax_rows(&mut scores, p + 1);
 
@@ -556,11 +554,10 @@ mod tests {
                 let qi = &q_head[i * head_dim..(i + 1) * head_dim];
                 for (j, score) in scores.iter_mut().enumerate() {
                     let kj = &keys[j * head_dim..(j + 1) * head_dim];
-                    let mut dot = 0.0f32;
-                    for d in 0..head_dim {
-                        dot += qi[d] * kj[d];
-                    }
-                    *score = dot * scale;
+                    // Same kernel as `attend_rows` (D32): this test pins the *parallel
+                    // decomposition* as bit-identical to a serial loop, not the dot
+                    // kernel, which is covered by the tensor crate's oracle tests.
+                    *score = tensor::ops::dot(qi, kj) * scale;
                 }
                 softmax_rows(&mut scores, p + 1);
                 for (j, &w) in scores.iter().enumerate() {

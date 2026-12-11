@@ -154,6 +154,14 @@ fn dot_block(
 
 type DotFn = fn(&[f32], &[f32]) -> f32;
 
+/// Dot product of two equal-length f32 slices, using the selected kernel (NEON on
+/// aarch64, f64-accumulating scalar under `FOUNDRY_SCALAR=1`). Exposed for attention,
+/// whose score loop was a 64-long dependent f32 chain (D32).
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "dot needs equal lengths");
+    select_dot()(a, b)
+}
+
 /// Pick the dot-product kernel once. `FOUNDRY_SCALAR=1` forces the scalar f64
 /// kernel so a before/after comparison can be run from one binary (hard rule 3:
 /// a speedup claim needs both numbers from the same harness).

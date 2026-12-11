@@ -687,5 +687,27 @@ that is the user's call, not a silent default. `FOUNDRY_ACTQ` is unaffected by
 
 ---
 
-### D32 — *(next decision goes here)*
+### D32 — Attention scores use the NEON dot; first profiler run of prefill
+**Profile** (macOS `sample`, 512-token int8+ACTQ prefill, load ~15, thread-samples, so
+shares are of CPU time across threads, not of wall time): `linear_q` ~60%, `attend_rows`
+~35%, `expf`+`softmax_rows` ~3%, `quantize_acts` ~2%, everything else <1% each. This is the
+first measured breakdown; earlier causes (D26, D27) were found by reading code.
+
+**Change:** `attend_rows` computed each score as `dot += qi[d] * kj[d]`, one dependent f32
+chain of `head_dim` (64) adds. It now calls `tensor::ops::dot` (the selected NEON kernel,
+f64 total). Parity: logits 1.235e-6 relative, worst per-activation 4.1e-6 (was 1.2e-5).
+
+**Result, direction only (interleaved, same heavy load):** f32 prefill ~170 -> ~179 tok/s,
+int8+ACTQ ~250 -> ~260, i.e. +4-5%. Much smaller than 35% of samples implied, so the time
+inside `attend_rows` is mostly something else: the value accumulation
+(`out += w * v_j`), per-query `vec![0; p+1]` allocation, `expf`, or load imbalance across
+causal blocks (late rows do ~8x the work of early ones). Not yet separated.
+
+*Not done:* NEON/blocked value accumulation; replacing per-query allocation; balancing
+the causal blocks; a per-function wall-time measurement (needs a single-thread profile or
+timers) before guessing again.
+
+---
+
+### D33 — *(next decision goes here)*
 **open**
