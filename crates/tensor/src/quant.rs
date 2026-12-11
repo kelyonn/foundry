@@ -210,6 +210,14 @@ fn dot_block_q(
 ) {
     const TILE_M: usize = 64;
     let dot = select_dot_q();
+
+    // Prefill (m >= 4): 4x4 register-blocked kernel (D30), as in `ops::dot_block`.
+    #[cfg(target_arch = "aarch64")]
+    if m >= 4 && crate::ops::micro_enabled() {
+        dot_block_q_micro(xd, wd, scales, m, k, j_lo, j_hi, out, out_n);
+        return;
+    }
+
     let mut i0 = 0;
     while i0 < m {
         let i1 = (i0 + TILE_M).min(m);
@@ -310,10 +318,192 @@ unsafe fn dot_q_neon(x_row: &[f32], w_row: &[i8]) -> f32 {
     acc
 }
 
+/// 4 rows of `x` x 4 rows of `w` per step; ragged edges fall back to the
+/// per-element NEON dot. Same traversal as `ops::dot_block_micro`.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn dot_block_q_micro(
+    xd: &[f32],
+    wd: &[i8],
+    scales: &[f32],
+    m: usize,
+    k: usize,
+    j_lo: usize,
+    j_hi: usize,
+    out: &mut [f32],
+    out_n: usize,
+) {
+    const TILE_M: usize = 64;
+    let mut i0 = 0;
+    while i0 < m {
+        let i1 = (i0 + TILE_M).min(m);
+        let mut j = j_lo;
+        while j < j_hi {
+            let jn = 4.min(j_hi - j);
+            let mut i = i0;
+            while i < i1 {
+                let rn = 4.min(i1 - i);
+                if rn == 4 && jn == 4 {
+                    let tile = micro_q_4x4(&xd[i * k..(i + 4) * k], &wd[j * k..(j + 4) * k], k);
+                    for (r, row) in tile.iter().enumerate() {
+                        for (c, &v) in row.iter().enumerate() {
+                            out[(i + r) * out_n + (j + c - j_lo)] = v * scales[j + c];
+                        }
+                    }
+                } else {
+                    for r in 0..rn {
+                        for c in 0..jn {
+                            out[(i + r) * out_n + (j + c - j_lo)] = dot_q_neon_safe(
+                                &xd[(i + r) * k..(i + r + 1) * k],
+                                &wd[(j + c) * k..(j + c + 1) * k],
+                            ) * scales[j + c];
+                        }
+                    }
+                }
+                i += rn;
+            }
+            j += jn;
+        }
+        i0 = i1;
+    }
+}
+
+/// Unscaled 4x4 tile of `x_r . q_c` (the caller applies the per-row weight scale).
+#[cfg(target_arch = "aarch64")]
+fn micro_q_4x4(x4: &[f32], w4: &[i8], k: usize) -> [[f32; 4]; 4] {
+    assert_eq!(x4.len(), 4 * k);
+    assert_eq!(w4.len(), 4 * k);
+    // SAFETY: NEON is mandatory on aarch64; slice lengths checked above.
+    unsafe { micro_q_4x4_neon(x4.as_ptr(), w4.as_ptr(), k) }
+}
+
+/// One 4-lane k-sub-step: widen sub-vector `S` of each of the 4 weight rows to f32
+/// (the conversions are amortised over 4 x-rows now) and do 16 FMAs.
+///
+/// # Safety
+/// `xp + r*k + p + 4*S + 4 <= xp + 4*k` for r in 0..4.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn q_step<const S: usize>(
+    acc: &mut [[std::arch::aarch64::float32x4_t; 4]; 4],
+    xp: *const f32,
+    k: usize,
+    p: usize,
+    w16: &[std::arch::aarch64::int8x16_t; 4],
+) {
+    use std::arch::aarch64::*;
+    let mut wf = [vdupq_n_f32(0.0); 4];
+    for c in 0..4 {
+        let h = if S < 2 {
+            vmovl_s8(vget_low_s8(w16[c]))
+        } else {
+            vmovl_s8(vget_high_s8(w16[c]))
+        };
+        let q = if S.is_multiple_of(2) {
+            vget_low_s16(h)
+        } else {
+            vget_high_s16(h)
+        };
+        wf[c] = vcvtq_f32_s32(vmovl_s16(q));
+    }
+    for (r, acc_r) in acc.iter_mut().enumerate() {
+        let x = vld1q_f32(xp.add(r * k + p + 4 * S));
+        for c in 0..4 {
+            acc_r[c] = vfmaq_f32(acc_r[c], x, wf[c]);
+        }
+    }
+}
+
+/// # Safety
+/// `xp` points to `4 * k` f32 and `wp` to `4 * k` i8 (rows `k` apart); all loads are
+/// at offsets `< k16 <= k` within each row.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn micro_q_4x4_neon(xp: *const f32, wp: *const i8, k: usize) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+    let k16 = k / 16 * 16;
+    let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+    let mut p = 0;
+    while p < k16 {
+        // SAFETY: p + 16 <= k16 <= k for every row.
+        let w16 = [
+            vld1q_s8(wp.add(p)),
+            vld1q_s8(wp.add(k + p)),
+            vld1q_s8(wp.add(2 * k + p)),
+            vld1q_s8(wp.add(3 * k + p)),
+        ];
+        q_step::<0>(&mut acc, xp, k, p, &w16);
+        q_step::<1>(&mut acc, xp, k, p, &w16);
+        q_step::<2>(&mut acc, xp, k, p, &w16);
+        q_step::<3>(&mut acc, xp, k, p, &w16);
+        p += 16;
+    }
+    let mut out = [[0.0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            let mut t = vaddvq_f32(acc[r][c]);
+            for q in k16..k {
+                t += *xp.add(r * k + q) * *wp.add(c * k + q) as f32;
+            }
+            out[r][c] = t;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ops::linear;
+
+    /// The 4x4 int8 microkernel against an f64 oracle, over ragged m, n, k.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q_microkernel_matches_the_f64_oracle_on_ragged_shapes() {
+        let mut seed = 0x1357_9bdfu32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for &(m, n, k) in &[
+            (4usize, 4usize, 16usize),
+            (4, 4, 3),
+            (5, 7, 17),
+            (8, 8, 128),
+            (9, 6, 129),
+            (67, 13, 896),
+            (4, 9, 4871),
+        ] {
+            let x: Vec<f32> = (0..m * k)
+                .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            let w: Vec<i8> = (0..n * k)
+                .map(|_| ((rnd() % 255) as i32 - 127) as i8)
+                .collect();
+            let scales: Vec<f32> = (0..n).map(|j| 0.01 + j as f32 * 0.001).collect();
+            let mut got = vec![0.0f32; m * n];
+            dot_block_q_micro(&x, &w, &scales, m, k, 0, n, &mut got, n);
+            for i in 0..m {
+                for j in 0..n {
+                    let (mut want, mut mag) = (0.0f64, 0.0f64);
+                    for t in 0..k {
+                        let p = x[i * k + t] as f64 * w[j * k + t] as f64;
+                        want += p;
+                        mag += p.abs();
+                    }
+                    want *= scales[j] as f64;
+                    mag = (mag * scales[j] as f64).max(1.0);
+                    assert!(
+                        (got[i * n + j] as f64 - want).abs() <= 2e-5 * mag,
+                        "m={m} n={n} k={k} i={i} j={j}: got {}, want {want}",
+                        got[i * n + j]
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn selected_q_kernel_matches_the_scalar_one() {

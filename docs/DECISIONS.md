@@ -612,5 +612,51 @@ value). Windows are non-overlapping so the f32 and int8 runs see exactly the sam
 
 ---
 
-### D29 — *(next decision goes here)*
+### D29 — Register-blocked 4x4 NEON microkernel for prefill (f32)
+The one-dot-per-output NEON kernel does 2 loads per FMA, so prefill was load-bound, not
+FMA-bound. `dot_block_micro` computes 4 rows of `x` against 4 rows of `w` per step with 16
+accumulators held in registers: 8 loads per 16 FMAs. Used only when `m >= 4` (prefill);
+decode (`m == 1`) is weight-bandwidth-bound and stays on `dot_neon`. Accuracy mechanism is
+the same as D23 (f32 FMA inside a block, flush to f64 every 128 elements, f64 scalar tail).
+`FOUNDRY_NOMICRO=1` restores the previous path for same-binary A/B.
+
+Checks: `microkernel_matches_the_f64_oracle_on_ragged_shapes` (ragged m, n, k, multiple
+flush blocks); `parity` passes, logits 1.33e-6 relative (was 1.78e-6), argmax agrees.
+Direction only, **not a quotable result**: two interleaved micro/no-micro pairs under the
+same heavy background load (another process held the CPU) gave ~170 vs ~85 prefill tok/s,
+decode unchanged. Re-run `./scripts/bench.sh` on an idle machine before any README number
+changes. Summation order differs from D23, so results are no longer bit-identical to it.
+
+*Not done:* int8 prefill (`quant.rs`) still uses the per-output dot; it needs the same
+blocking plus activation quantization to use `sdot`. That is the larger gap to llama.cpp
+Q8_0 (~5x on prefill) and is the next step.
+
+*Rejected:* an 8x4 or 4x8 tile before measuring 4x4 (more registers, spill risk, no
+evidence it helps); changing decode (bandwidth-bound, D23 negative result).
+
+---
+
+### D30 — int8 prefill gets the same 4x4 register blocking (f32 activations kept)
+`quant.rs::dot_block_q_micro` applies D29's tiling to the int8 path: 4 activation rows x 4
+weight rows per step, i8 weights widened to f32 once per 4 activation rows instead of once
+per row. Used only for `m >= 4`; decode is untouched. Same `FOUNDRY_NOMICRO=1` switch.
+Numerics are unchanged in kind (f32 FMA, per-row weight scale applied after the dot).
+
+Checks: `q_microkernel_matches_the_f64_oracle_on_ragged_shapes`; `parity --int8` passes
+D25's gate with mean KL 5.857e-3 over positions 1.. (was 5.9e-3), position 0 KL 2.008e-1,
+0/5 argmax flips. Direction only, **not quotable**: two interleaved pairs under the same
+heavy background load, ~163 vs ~85 prefill tok/s (~1.9-2.0x). Re-run `./scripts/bench.sh`
+idle before changing any README number.
+
+Observation: int8 and f32 prefill now both land near 165 tok/s, i.e. weight-only int8
+buys memory and decode bandwidth, not prefill arithmetic. llama.cpp Q8_0 is ahead on
+prefill because it also quantizes activations and uses integer dot instructions.
+
+*Not done (next):* activation quantization + `sdot`. It changes numerics (D25 gate applies,
+and per-row activation scales are risky given the massive-activation outliers; per-32-block
+scales as in Q8_0 are the safer design) and needs its own decision.
+
+---
+
+### D31 — *(next decision goes here)*
 **open**

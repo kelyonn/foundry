@@ -130,6 +130,15 @@ fn dot_block(
     out_n: usize,
 ) {
     let dot = select_dot();
+
+    // Prefill (m >= 4): register-blocked 4x4 microkernel (D29). Decode (m == 1) is
+    // bound by weight bandwidth, not by loads per FMA, so it stays on `dot`.
+    #[cfg(target_arch = "aarch64")]
+    if m >= MICRO_R && micro_enabled() {
+        dot_block_micro(xd, wd, m, k, j_lo, j_hi, out, out_n);
+        return;
+    }
+
     let mut i0 = 0;
     while i0 < m {
         let i1 = (i0 + TILE_M).min(m);
@@ -237,6 +246,143 @@ unsafe fn dot_neon(x_row: &[f32], w_row: &[f32]) -> f32 {
         total += x_row[t] as f64 * w_row[t] as f64;
     }
     total as f32
+}
+
+/// Microkernel tile: `MICRO_R` rows of `x` times `MICRO_C` rows of `w`.
+#[cfg(target_arch = "aarch64")]
+const MICRO_R: usize = 4;
+#[cfg(target_arch = "aarch64")]
+const MICRO_C: usize = 4;
+
+/// `FOUNDRY_SCALAR=1` or `FOUNDRY_NOMICRO=1` turns the microkernel off, so the
+/// previous one-dot-per-output NEON path can be A/B'd from the same binary.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn micro_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FOUNDRY_SCALAR").is_none()
+            && std::env::var_os("FOUNDRY_NOMICRO").is_none()
+    })
+}
+
+/// Same contract as the plain loop in `dot_block`, but walks the output in 4x4
+/// tiles. Ragged edges (m % 4, width % 4) fall back to the per-element NEON dot.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn dot_block_micro(
+    xd: &[f32],
+    wd: &[f32],
+    m: usize,
+    k: usize,
+    j_lo: usize,
+    j_hi: usize,
+    out: &mut [f32],
+    out_n: usize,
+) {
+    let mut i0 = 0;
+    while i0 < m {
+        let i1 = (i0 + TILE_M).min(m);
+        let mut j = j_lo;
+        while j < j_hi {
+            let jn = MICRO_C.min(j_hi - j);
+            let mut i = i0;
+            while i < i1 {
+                let rn = MICRO_R.min(i1 - i);
+                if rn == MICRO_R && jn == MICRO_C {
+                    let tile = micro_4x4(
+                        &xd[i * k..(i + MICRO_R) * k],
+                        &wd[j * k..(j + MICRO_C) * k],
+                        k,
+                    );
+                    for (r, row) in tile.iter().enumerate() {
+                        for (c, &v) in row.iter().enumerate() {
+                            out[(i + r) * out_n + (j + c - j_lo)] = v;
+                        }
+                    }
+                } else {
+                    for r in 0..rn {
+                        for c in 0..jn {
+                            out[(i + r) * out_n + (j + c - j_lo)] = dot_neon_safe(
+                                &xd[(i + r) * k..(i + r + 1) * k],
+                                &wd[(j + c) * k..(j + c + 1) * k],
+                            );
+                        }
+                    }
+                }
+                i += rn;
+            }
+            j += jn;
+        }
+        i0 = i1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn micro_4x4(x4: &[f32], w4: &[f32], k: usize) -> [[f32; 4]; 4] {
+    assert_eq!(x4.len(), MICRO_R * k);
+    assert_eq!(w4.len(), MICRO_C * k);
+    // SAFETY: NEON is mandatory on aarch64; slice lengths checked above.
+    unsafe { micro_4x4_neon(x4.as_ptr(), w4.as_ptr(), k) }
+}
+
+/// 16 accumulators (4 x-rows x 4 w-rows, one 4-lane vector each) live in registers
+/// across the whole k loop. Per k-step of 4 that is 8 loads for 16 FMAs, against 2
+/// loads per FMA in the one-dot-per-output kernel; that ratio is the whole point.
+///
+/// Accuracy is kept the same way as `dot_neon`: every `BLOCK` elements the f32
+/// vectors are flushed into f64 totals, so no lane ever absorbs more than
+/// `BLOCK / 4` terms. A scalar f64 tail handles `k % 4`.
+///
+/// # Safety
+/// `xp` points to `4 * k` f32 (rows `k` apart), `wp` likewise; all loads are at
+/// offsets `< k4 <= k` within each row.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn micro_4x4_neon(xp: *const f32, wp: *const f32, k: usize) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+    const BLOCK: usize = 128;
+    let k4 = k / 4 * 4;
+    let mut total = [[0.0f64; 4]; 4];
+    let mut p = 0;
+    while p < k4 {
+        let end = (p + BLOCK).min(k4);
+        let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+        while p < end {
+            // SAFETY: p + 4 <= end <= k4 <= k, and each row has k elements.
+            let x0 = vld1q_f32(xp.add(p));
+            let x1 = vld1q_f32(xp.add(k + p));
+            let x2 = vld1q_f32(xp.add(2 * k + p));
+            let x3 = vld1q_f32(xp.add(3 * k + p));
+            let w0 = vld1q_f32(wp.add(p));
+            let w1 = vld1q_f32(wp.add(k + p));
+            let w2 = vld1q_f32(wp.add(2 * k + p));
+            let w3 = vld1q_f32(wp.add(3 * k + p));
+            let xs = [x0, x1, x2, x3];
+            let ws = [w0, w1, w2, w3];
+            for r in 0..4 {
+                for c in 0..4 {
+                    acc[r][c] = vfmaq_f32(acc[r][c], xs[r], ws[c]);
+                }
+            }
+            p += 4;
+        }
+        for r in 0..4 {
+            for c in 0..4 {
+                total[r][c] += vaddvq_f32(acc[r][c]) as f64;
+            }
+        }
+    }
+    let mut out = [[0.0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            let mut t = total[r][c];
+            for q in k4..k {
+                t += *xp.add(r * k + q) as f64 * *wp.add(c * k + q) as f64;
+            }
+            out[r][c] = t as f32;
+        }
+    }
+    out
 }
 
 /// Root-mean-square layer norm, applied per row.
@@ -436,6 +582,53 @@ mod tests {
                 (got - want).abs() <= 1e-6 * scale,
                 "k={k}: got {got}, want {want}, scale {scale}"
             );
+        }
+    }
+
+    /// The 4x4 microkernel against the f64 oracle, over ragged m, n and k: below one
+    /// tile, exact multiples, ragged edges on every axis, and k spanning several
+    /// flush blocks plus a scalar tail.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn microkernel_matches_the_f64_oracle_on_ragged_shapes() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        for &(m, n, k) in &[
+            (4usize, 4usize, 4usize),
+            (4, 4, 3),
+            (5, 7, 17),
+            (8, 8, 128),
+            (9, 6, 129),
+            (67, 13, 896),
+            (4, 9, 4871),
+        ] {
+            let x = Tensor::new((0..m * k).map(|_| rnd()).collect(), vec![m, k]);
+            let w = Tensor::new((0..n * k).map(|_| rnd()).collect(), vec![n, k]);
+            let mut got = vec![0.0f32; m * n];
+            dot_block_micro(x.data(), w.data(), m, k, 0, n, &mut got, n);
+            for i in 0..m {
+                for j in 0..n {
+                    let xr = &x.data()[i * k..(i + 1) * k];
+                    let wr = &w.data()[j * k..(j + 1) * k];
+                    let want = dot_scalar(xr, wr);
+                    let scale: f32 = xr
+                        .iter()
+                        .zip(wr)
+                        .map(|(a, b)| (a * b).abs())
+                        .sum::<f32>()
+                        .max(1.0);
+                    assert!(
+                        (got[i * n + j] - want).abs() <= 1e-6 * scale,
+                        "m={m} n={n} k={k} i={i} j={j}: got {}, want {want}",
+                        got[i * n + j]
+                    );
+                }
+            }
         }
     }
 
