@@ -26,7 +26,7 @@ if [[ ! -f "$MODEL/model.safetensors" ]]; then
 fi
 
 echo "building --release ..."
-cargo build --release -q -p cli --bins
+cargo build --release -q -p cli -p model --bins
 
 echo
 echo "================================================================"
@@ -74,7 +74,7 @@ echo
 echo "################ correctness gate ################"
 echo "Correctness is not a benchmark, it is a gate (docs/BENCHMARKS.md)."
 if [[ -d tests/fixtures/qwen05b_f64 ]]; then
-  ./target/release/parity "$MODEL" tests/fixtures/qwen05b_f64 2>/dev/null | tail -5
+  ./target/release/parity "$MODEL" tests/fixtures/qwen05b_f64 | tail -5
 else
   echo "no reference fixtures — run scripts/dump_reference.py --dtype float64"
 fi
