@@ -25,7 +25,7 @@
     <td><sub>NOT USED</sub><br><b>PyTorch · transformers · ONNX · BLAS</b></td>
     <td><sub>MODEL</sub><br><b>Qwen2.5-0.5B-Instruct</b></td>
     <td><sub>VALID JSON</sub><br><b>500 / 500</b> grammar · <b>100 / 100</b> on-model</td>
-    <td><sub>LOGIT PARITY</sub><br><b>1.78e-6</b></td>
+    <td><sub>LOGIT PARITY</sub><br><b>1.24e-6</b></td>
   </tr>
 </table>
 
@@ -44,7 +44,7 @@ Foundry has two halves.
 The model files (about 1 GB) go in `models/qwen2.5-0.5b/`. [`docs/MODEL.md`](docs/MODEL.md) says where to get them.
 
 ```bash
-cargo test --release                              # 103 tests
+cargo test --release                              # 108 tests
 
 cargo run --release -p cli -- --chat --prompt "Give me a person: name, age, city." \
   --schema '{"type":"object","properties":{"name":{"type":"string","maxLength":16},"age":{"type":"integer"},"city":{"type":"string","maxLength":16}}}'
@@ -96,15 +96,15 @@ Apple M5, 10 cores, 16 GB, rustc 1.97.1 `--release`. Ten timed runs after three 
 
 | Metric | f32 | int8 |
 |---|---|---|
-| Logit parity vs. HuggingFace (relative) | **1.78e-6** | |
+| Logit parity vs. HuggingFace (relative) | **1.24e-6** | |
 | Tokenizer ID parity | **42 / 42** | |
-| Prefill (tok/s) | 157.3 | 153.8 |
-| Decode (tok/s) | 21.5 | 43.4 |
+| Prefill (tok/s) | 329.5 | 330.3 |
+| Decode (tok/s) | 22.5 | 48.9 |
 | Weights in memory | 1,884.6 MB | **473.1 MB** (3.98× smaller) |
-| Peak RSS | 2,970 MB | 2,078 MB |
-| Perplexity change (wikitext-2, 59,941 tokens) | | **−0.01%** |
+| Peak RSS | 2,969 MB | 2,070 MB |
+| Perplexity change (wikitext-2, 59,941 tokens) | | **−0.04%** |
 
-> Prefill, decode and peak RSS were re-run on 6 Dec 2026 on an idle Mac (load 1.4; p95 within 5% of the median), after D26 and D27. The llama.cpp comparison in `docs/BENCHMARKS.md` predates that re-run and has not been repeated.
+> Speeds, memory, JSON and llama.cpp numbers are from one full `bench.sh` run on 25 Dec 2026 (git `ba8c834`), with nothing else heavy running. Parity was run separately on the same code.
 
 **Constrained vs. prompted-only JSON** — same model, same chat prompt (schema included in the text), 100 generations each over four schemas, temperature 0.7, judged by `serde_json` and an independent schema checker (`json_compare`):
 
@@ -114,20 +114,21 @@ Apple M5, 10 cores, 16 GB, rustc 1.97.1 `--release`. Ten timed runs after three 
 | Parses after stripping a ``` fence | 98 / 100 | **100 / 100** |
 | Conforms to the schema, strict | 37 / 100 | **100 / 100** |
 | Conforms after stripping a fence | 76 / 100 | **100 / 100** |
-| Cost of the mask (DFA mask + advance) | — | **0.19 ms / token** (≈0.4% of a 47 ms f32 decode step) |
+| Cost of the mask (DFA mask + advance) | — | **0.19 ms / token** (≈0.4% of a 44 ms f32 decode step) |
 
-The int8 run gives the same shape (53 / 38 / 100 / 100). Constrained decode tok/s reads slightly *higher* than prompted-only (26.0 vs 23.8) because its outputs are shorter and carry less context, not because masking is free speed — the per-token mask cost above is the honest overhead number.
+The int8 run gives the same shape (53 / 38 / 100 / 100). Constrained decode tok/s reads slightly *higher* than prompted-only (26.3 vs 23.7) because its outputs are shorter and carry less context, not because masking is free speed — the per-token mask cost above is the honest overhead number.
 
 **Against llama.cpp** (Homebrew build, official Qwen GGUFs, `-ngl 0`, 10 threads; mean ± sd). A reference point, **not a like-for-like race**: its build links Apple's Accelerate BLAS for prompt processing, which this project forbids itself, and Q8_0 uses a scale per 32 weights where this uses one per row.
 
 | | prefill (tok/s) | decode (tok/s) |
 |---|---|---|
-| llama.cpp F16 | 362 ± 45 | 26.8 ± 2.3 |
-| Foundry f32 | 95.8 | 21.0 |
-| llama.cpp Q8_0 | 771 ± 45 | 87.2 ± 2.0 |
-| Foundry int8 | 96.2 | 40.8 |
+| llama.cpp F16 | 378 ± 12 | 30.8 ± 1.0 |
+| Foundry f32 | 329.5 | 22.5 |
+| llama.cpp Q8_0 | 837 ± 22 | 94.5 ± 2.9 |
+| Foundry int8 | 330.3 | 48.9 |
+| Foundry int8, `FOUNDRY_ACTQ=1` | 484.5 | 48.8 |
 
-Foundry is about 3.8× behind on f32 prefill and 8× behind on int8 prefill, and 1.3× / 2.1× behind on decode. Decode is the fairer comparison (memory- and kernel-bound, no BLAS involved).
+Foundry is about 1.1× behind on f32 prefill and 2.5× behind on int8 prefill, and 1.4× / 1.9× behind on decode. `FOUNDRY_ACTQ=1` quantises activations too and cuts the int8 prefill gap to 1.7×, but it raises the perplexity change to +0.13%, so it is off by default. Decode is the fairer comparison (memory- and kernel-bound, no BLAS involved).
 
 <details>
 <summary><b>What the SIMD work bought, and what it did not</b></summary>
@@ -137,12 +138,12 @@ Same binary, same harness, `FOUNDRY_SCALAR=1` switching the kernels (the scalar 
 
 | | scalar | NEON |
 |---|---|---|
-| f32 prefill | 32.0 | 95.8 |
-| f32 decode | 20.3 | 21.0 |
-| int8 prefill | 25.5 | 96.2 |
-| int8 decode | 13.4 | 40.8 |
+| f32 prefill | 45.5 | 329.5 |
+| f32 decode | 19.5 | 22.5 |
+| int8 prefill | 56.1 | 330.3 |
+| int8 decode | 23.4 | 48.9 |
 
-f32 decode barely moved: it is bound by streaming ~2 GB of weights per token, so a faster dot product has nothing to speed up. Prefill at 512 tokens now plateaus near 96 tok/s for both precisions, which points away from the matmul; attention is still scalar and O(seq²) (a hypothesis — not profiled). See [explainer 07](docs/explainers/07-matmul-performance.md).
+f32 decode barely moved: it is bound by streaming ~2 GB of weights per token, so a faster dot product has little to speed up. Prefill gained most from computing 4×4 blocks of outputs at once ([D29, D30](docs/DECISIONS.md)). A profile of int8 prefill with `FOUNDRY_ACTQ=1` put about 60% of CPU time in the matmul and 35% in attention (D32). See [explainer 07](docs/explainers/07-matmul-performance.md).
 
 </details>
 
@@ -158,7 +159,7 @@ Weight-only int8 still multiplies in f32, so every weight is widened and convert
 <summary><b>Why the perplexity sample is large, and what it read at 767 tokens</b></summary>
 <br>
 
-At 256 tokens the change read −0.17%, which would mean int8 beat f32. At 512 it read +0.11%, at 768 +0.10%. Below about 768 tokens even the sign is noise. The 767-token slice is committed and reproduces offline. The headline row uses the whole wikitext-2 test split (59,941 scored tokens, 1,024-token windows, [D28](docs/DECISIONS.md)): f32 16.5566, int8 16.5546. At that size the sign is stable and the cost of int8 is indistinguishable from zero.
+At 256 tokens the change read −0.17%, which would mean int8 beat f32. At 512 it read +0.11%, at 768 +0.10%. Below about 768 tokens even the sign is noise. The 767-token slice is committed and reproduces offline. The headline row uses the whole wikitext-2 test split (59,941 scored tokens, 1,024-token windows, [D28](docs/DECISIONS.md)): f32 16.5826, int8 16.5753. At that size the cost of int8 is indistinguishable from zero.
 
 </details>
 
@@ -172,7 +173,7 @@ A systematic bug hunt across all five crates found a reachable panic and a one-l
 
 ## Status
 
-Complete for v1: engine, grammar compiler, constrained generation, int8, NEON kernels, typed errors, benchmarks and writeup. Clippy clean, 103 tests. What went wrong along the way, including negative results, is in [`docs/WRITEUP.md`](docs/WRITEUP.md); each module has an interview-style explainer in [`docs/explainers/`](docs/explainers/README.md).
+Complete for v1: engine, grammar compiler, constrained generation, int8, NEON kernels, typed errors, benchmarks and writeup. Clippy clean, 108 tests. What went wrong along the way, including negative results, is in [`docs/WRITEUP.md`](docs/WRITEUP.md); each module has an interview-style explainer in [`docs/explainers/`](docs/explainers/README.md).
 
 <details>
 <summary><b>Layout and documents</b></summary>

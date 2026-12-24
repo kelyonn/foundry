@@ -115,61 +115,54 @@ Written in week 4. Must:
 
 ## Results
 
-Generated from a clean-tree run of `scripts/bench.sh` on 2026-11-17 (git `b2b3a82`),
-Apple M5, 10 cores, 16 GB, Darwin 27.2.0, rustc 1.97.1 `--release`, 10 threads,
-512-token prompt → 128 generated, 10 timed runs after 3 warm-ups. Raw output is not
-committed (`bench-results/` is gitignored); rerun the script to regenerate it. The
-README table is the same data. Numbers vary a few percent run to run, and llama-bench's
-own spread is large (see ± below), so differences under ~10% are not claims.
+One clean-tree run of `scripts/bench.sh` on 2026-12-25 (git `ba8c834`), Apple M5, 10 cores,
+16 GB, Darwin 27.2.0, rustc 1.97.1 `--release`, 10 threads, 512-token prompt → 128 generated,
+10 timed runs after 3 warm-ups. Nothing else heavy was running. Raw output is not committed;
+rerun the script to regenerate it. The README table is the same data. Differences under ~10%
+are not claims.
+
+That run's correctness gate printed nothing: the script never built `parity` and hid the
+error. Both are fixed, and `parity` passed when run separately on the same code (f32 logits
+1.235e-6 relative, int8 mean KL 5.857e-3, argmax agrees).
 
 ### Throughput (medians)
 
-Foundry columns: 6 Dec 2026, idle machine (load 1.4), `target/release/bench` with `bench.sh`'s settings (512 → 128, 10 runs), f32 and int8 run separately. The llama.cpp columns are from the earlier full `bench.sh` run and were not repeated, so the ratios against llama.cpp are stale.
-
 | Metric | Foundry f32 | Foundry int8 | llama.cpp F16 | llama.cpp Q8_0 |
 |---|---|---|---|---|
-| Prefill (tok/s), 512-token prompt | 157.3 (p95 153.7) | 153.8 (p95 146.9) | 362 ± 45 | 771 ± 45 |
-| Decode (tok/s), 128 tokens | 21.5 (p95 20.5) | 43.4 (p95 43.1) | 26.8 ± 2.3 | 87.2 ± 2.0 |
-| Time to first token (ms) | 3,258 | 3,346 | — | — |
+| Prefill (tok/s), 512-token prompt | 329.5 (p95 306.5) | 330.3 (p95 322.9) | 378 ± 12 | 837 ± 22 |
+| Decode (tok/s), 128 tokens | 22.5 (p95 22.4) | 48.9 (p95 48.5) | 30.8 ± 1.0 | 94.5 ± 2.9 |
+| Time to first token (ms) | 1,566 | 1,550 | — | — |
+
+With `FOUNDRY_ACTQ=1` (D31, off by default), int8 prefill is 484.5 (p95 481.6), decode 48.8
+and time to first token 1,058 ms.
 
 llama.cpp: Homebrew build (backend string `BLAS,MTL`), official Qwen2.5-0.5B-Instruct
 GGUFs, `-ngl 0 -t 10 -r 10`, mean ± sd as `llama-bench` reports. **Not like-for-like:**
 Accelerate BLAS handles its prompt processing; Q8_0 is per-32-block scales vs our
-per-row; F16 vs our f32 weights (half the bytes). The honest summary: ~3.8× behind
-(f32/F16) and ~8× behind (int8/Q8_0) on prefill, ~1.3× and ~2.1× behind on decode.
+per-row; F16 vs our f32 weights (half the bytes). Foundry is ~1.1× behind (f32/F16) and
+~2.5× behind (int8/Q8_0) on prefill, ~1.4× and ~1.9× behind on decode.
 
 ### Kernel A/B (same binary, `FOUNDRY_SCALAR=1`)
 
 | | scalar | NEON |
 |---|---|---|
-| f32 prefill / decode | 32.0 / 20.3 | 95.8 / 21.0 |
-| int8 prefill / decode | 25.5 / 13.4 | 96.2 / 40.8 |
+| f32 prefill / decode | 45.5 / 19.5 | 329.5 / 22.5 |
+| int8 prefill / decode | 56.1 / 23.4 | 330.3 / 48.9 |
 
-Negative result worth keeping: f32 decode did not improve (1.04×) — it streams ~2 GB of
-weights per token and is bound by that, not by the dot product. int8 decode improved 3×
-because it moves a quarter of the bytes. Prefill is now flat at ~96 tok/s for both,
-suggesting the remaining cost is elsewhere. Reading the code afterwards found two
-things (not a profiler run): attention was single-threaded, and prefill projected every
-prompt position through the 151,936-row output matrix. Both are fixed in D26 and D27.
+The scalar runs were made the same day, straight after a build, and f32 scalar prefill varied
+(p95 35.4), so read its 7× as approximate.
 
-> **Numbers in this file and the README were measured before D26/D27 and are stale for
-> prefill** (decode is unchanged). They have not been re-measured: the machine was
-> saturated by an unrelated process (load average 60–140) when this was written, and a
-> run under that load is not quotable (llama.cpp's own decode read 1.4 tok/s against
-> 26.8 here). Re-run `./scripts/bench.sh` on an idle machine before quoting any
-> throughput number. An interleaved old-vs-new A/B under identical load showed prefill
-> moving the right way (~1.4–1.6×); that is a direction, not a result.
->
-> Also fixed: `bench` printed the *fastest* run under "p95" and the *slowest* under
-> "best" for tok/s rows (both columns came from one ascending sort). p95 now means the
-> slow tail for every row.
+Negative result worth keeping: f32 decode barely improved (1.15×). It streams ~2 GB of
+weights per token and is bound by that, not by the dot product. int8 decode improved 2.1×
+because it moves a quarter of the bytes. Prefill improved most, because the 4×4 microkernels (D29, D30)
+only run there. The threaded attention and last-row logits (D26, D27) are in both columns.
 
 ### Memory
 
 | Metric | f32 | int8 |
 |---|---|---|
 | Weights resident | 1,884.6 MB | 473.1 MB (3.98×) |
-| Peak RSS (512 prompt + 128 gen) | 3,555 MB | 2,387 MB |
+| Peak RSS (512 prompt + 128 gen) | 2,969 MB | 2,070 MB |
 | KV cache @ 4096 (arithmetic) | 96.0 MB | 96.0 MB |
 
 Peak RSS includes the mmapped 988 MB checkpoint and, for int8, the transient f32 tensors
@@ -178,7 +171,7 @@ created while quantizing.
 ### Quantization quality
 
 wikitext-2 test split, 59,941 scored tokens in non-overlapping 1,024-token windows (D28):
-f32 perplexity 16.5566, int8 16.5546, **−0.01%**. Reproduce with
+f32 perplexity 16.5826, int8 16.5753, **−0.04%** (int8 with `FOUNDRY_ACTQ=1`: 16.6045, +0.13%). Reproduce with
 `python scripts/fetch_wikitext2.py --full` then
 `./target/release/perplexity --text tests/fixtures/wikitext2_test_full.txt --tokens 60000 --window 1024`.
 
@@ -194,7 +187,7 @@ The committed 767-token slice, one window: f32 9.2710, int8 9.2798, +0.10%
 | Conforms to schema (strict) | 100 / 100 | 37 / 100 |
 | Conforms after stripping a fence | 100 / 100 | 76 / 100 |
 | DFA mask + advance (ms/token, median) | 0.19 | 0 (padding mask only) |
-| Decode tok/s (median per generation) | 26.0 | 23.8 |
+| Decode tok/s (median per generation) | 26.3 | 23.7 |
 | Vocab-index mask builds / cache hits | 153 / 1,626 | n/a |
 
 int8 run: strict parse 100 vs 53, strict conformance 100 vs 38. The tok/s gap is a

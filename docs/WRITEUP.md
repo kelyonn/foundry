@@ -10,10 +10,11 @@ An LLM inference engine in Rust with no ML libraries, running Qwen2.5-0.5B-Instr
 plus a grammar-constrained decoder that compiles a JSON Schema into a byte-level DFA and
 masks logits so output is valid by construction.
 
-The result in one paragraph: logits match an f64 HuggingFace reference to 1.78e-6 relative;
-int8 weights are 3.98× smaller for +0.10% perplexity; 100 of 100 constrained generations on
+The result in one paragraph: logits match an f64 HuggingFace reference to 1.24e-6 relative;
+int8 weights are 3.98× smaller with no measurable perplexity cost (−0.04% on 59,941 tokens); 100 of 100 constrained generations on
 the real model conform to their schema versus 37 of 100 for the same model prompted only,
-at 0.19 ms/token of masking. It is 4–8× slower than llama.cpp on prefill and 1.3–2.1× on decode.
+at 0.19 ms/token of masking. It is 1.1–2.5× slower than llama.cpp on prefill
+and 1.4–1.9× on decode.
 
 ## The decision that shaped the project: the roadmap was inverted (D11)
 
@@ -58,18 +59,19 @@ promise instead (D12–D14): the grammar guarantees *shape*, not value bounds, a
    (D19, D24).
 5. **The thread-spawn tax (D16 → D22).** The first threaded matmul spawned OS threads per call.
    Fine for prefill, a fixed cost for decode. Replaced by a persistent pool; output unchanged.
-6. **SIMD helped less than hoped, and in a specific way (D23).** Same binary, scalar vs NEON:
-   f32 prefill 32→96 tok/s (3.0×), int8 decode 13.4→40.8 (3.0×), but **f32 decode 20.3→21.0
-   (1.04×)**. Decode streams ~2 GB of weights per token; at 21 tok/s that is ~41 GB/s and a
-   faster dot product has nothing to speed up. And prefill now plateaus near 96 tok/s for
-   both precisions, which means the matmul is no longer the limit — attention is the suspect
-   (scalar, O(seq²)), but I did not profile it, so that stays a hypothesis.
+6. **SIMD helped less than hoped at first, and in a specific way (D23).** One NEON dot per
+   output took f32 prefill from 32 to 96 tok/s and int8 decode from 13.4 to 40.8, but **f32
+   decode only from 20.3 to 21.0**. Decode streams ~2 GB of weights per token, so a faster dot
+   product has little to speed up. Both precisions then stuck near 96 tok/s on prefill. Threading
+   attention, computing only the last row of logits (D26, D27) and working in 4×4 blocks held in
+   registers (D29, D30) took prefill to about 330 tok/s. Quantising activations too reaches 484,
+   for a perplexity change of +0.13%, so that is opt-in (D31).
 7. **"Constrained is faster" is a confound.** `json_compare` shows constrained decode tok/s
-   slightly above prompted-only (26.0 vs 23.8). That is output length and context size, not a
-   speedup from masking. The honest overhead is 0.19 ms/token against a ~47 ms step.
+   slightly above prompted-only (26.3 vs 23.7). That is output length and context size, not a
+   speedup from masking. The honest overhead is 0.19 ms/token against a ~44 ms step.
 8. **llama.cpp is not a clean comparison.** The Homebrew build links Accelerate BLAS for
    prompt processing, which this project forbids itself, and its Q8_0 format differs from mine.
-   The prefill gap (3.8×/8×) is partly that. Decode (1.3×/2.1× behind) is the fairer number.
+   The prefill gap (1.1×/2.5×) is partly that. Decode (1.4×/1.9× behind) is the fairer number.
 
 ## What I'd do differently
 
@@ -90,7 +92,7 @@ numbers from more than one machine; any comparison beyond the stated llama.cpp c
 ## Reproduce
 
 ```bash
-cargo test --release            # 103 tests
+cargo test --release            # 108 tests
 ./scripts/bench.sh              # every number above except perplexity
 cargo run --release -p cli --bin perplexity
 ```

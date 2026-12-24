@@ -718,5 +718,11 @@ timers) before guessing again.
 
 ---
 
+**Measured, 25 Dec 2026** (full `bench.sh`, nothing else heavy running, covers D29–D32): prefill
+329.5 (f32) and 330.3 (int8) tok/s, 484.5 with `FOUNDRY_ACTQ=1`; decode 22.5 and 48.9. These
+replace the "direction only" figures above.
+
+---
+
 ### D33 — *(next decision goes here)*
 **open**

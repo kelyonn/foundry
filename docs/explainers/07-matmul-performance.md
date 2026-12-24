@@ -43,26 +43,28 @@ terms an accumulator has absorbed, so bounding that number keeps it near the f64
 
 | | scalar | NEON |
 |---|---|---|
-| f32 prefill / decode | 32.0 / 20.3 | 95.8 / 21.0 |
-| int8 prefill / decode | 25.5 / 13.4 | 96.2 / 40.8 |
+| f32 prefill / decode | 45.5 / 19.5 | 329.5 / 22.5 |
+| int8 prefill / decode | 56.1 / 23.4 | 330.3 / 48.9 |
 
 **Read the table as a physics lesson:**
-- f32 **decode did not speed up**. Implied weight traffic is 1.98 GB × 21 tok/s ≈ 41 GB/s;
+- f32 **decode did not speed up**. Implied weight traffic is 1.98 GB × 22.5 tok/s ≈ 44 GB/s;
   the kernel was never the bottleneck, memory was. A faster dot product on a starved core is
-  a no-op. (The 1.04× is a negative result and it is *why* int8 exists.)
-- int8 decode **tripled**: a quarter of the bytes, and the scalar kernel's int→float
+  a no-op. (The 1.15× is a negative result and it is *why* int8 exists.)
+- int8 decode **doubled**: a quarter of the bytes, and the scalar kernel's int→float
   conversion work is now vectorised.
-- Prefill is now flat at ~96 tok/s regardless of precision. When two very different matmul
-  kernels give the same number, the matmul isn't the limit any more. Attention is still
-  scalar, per-head, O(seq²) with per-position allocation — the next place to look, but that
-  is a hypothesis; **it was not profiled**.
+- Prefill used to sit near 96 tok/s for both precisions with one dot product per output. Each
+  output needed two loads per multiply-add, so loading was the limit. Computing a 4×4 block of
+  outputs per step, with 16 accumulators held in registers, does 8 loads per 16 multiply-adds
+  (D29, D30). Threaded attention and last-row logits (D26, D27)
+  also raised prefill, but they are in both columns above.
 
-## Why it is still 4–8× behind llama.cpp on prefill
+## Why int8 prefill is still 2.5× behind llama.cpp
 
-It uses Accelerate BLAS (AMX) for prompt processing; we may not (hard rule 1), and our kernel
-is a single-instruction-stream NEON dot, not a register-blocked matrix-multiply microkernel
-(no outer-product tiling, no `i8mm`/`sdot`). Decode — where BLAS doesn't help — is within
-1.3× (f32) and 2.1× (int8).
+It uses Accelerate BLAS (AMX) for prompt processing; we may not (hard rule 1). Our int8 path
+also widens weights to f32 before multiplying, so it saves memory, not prefill arithmetic.
+`FOUNDRY_ACTQ=1` quantises activations and uses `sdot`, which reaches 484 tok/s (1.7× behind)
+for a perplexity change of +0.13% (D31). f32 prefill is within 1.1×, and decode is within
+1.4× (f32) and 1.9× (int8).
 
 ## Questions
 
@@ -71,4 +73,4 @@ is a single-instruction-stream NEON dot, not a register-blocked matrix-multiply 
 3. *What does the tile size trade?* Too small → weights re-streamed; too big → activation tile falls out of L2.
 4. *Why flush f32 blocks into f64?* Bounds accumulation error without paying f64 FMA throughput.
 5. *Why is the SIMD result not bit-identical, and how do you know it's right?* Different summation order; parity gate (relative 5e-5) + kernel-vs-oracle unit tests on ragged lengths.
-6. *Compute:* bytes streamed per f32 decode token ≈ 494,032,768 × 4 = 1.976 GB; at 21 tok/s ≈ 41.5 GB/s.
+6. *Compute:* bytes streamed per f32 decode token ≈ 494,032,768 × 4 = 1.976 GB; at 22.5 tok/s ≈ 44.5 GB/s.
