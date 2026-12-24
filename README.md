@@ -104,7 +104,7 @@ Apple M5, 10 cores, 16 GB, rustc 1.97.1 `--release`. Ten timed runs after three 
 | Peak RSS | 2,969 MB | 2,070 MB |
 | Perplexity change (wikitext-2, 59,941 tokens) | | **−0.04%** |
 
-> Speeds, memory, JSON and llama.cpp numbers are from one full `bench.sh` run on 25 Dec 2026 (git `ba8c834`), with nothing else heavy running. Parity was run separately on the same code.
+> Speeds, memory, JSON and llama.cpp numbers are from one full `bench.sh` run on 25 Dec 2026 (git `ba8c834`), with nothing else heavy running. The `FOUNDRY_ACTQ=1` and `FOUNDRY_SCALAR=1` rows are separate runs of the same `bench` tool with the same settings, that day. Parity was also run separately on the same code.
 
 **Constrained vs. prompted-only JSON** — same model, same chat prompt (schema included in the text), 100 generations each over four schemas, temperature 0.7, judged by `serde_json` and an independent schema checker (`json_compare`):
 

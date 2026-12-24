@@ -133,7 +133,7 @@ error. Both are fixed, and `parity` passed when run separately on the same code 
 | Decode (tok/s), 128 tokens | 22.5 (p95 22.4) | 48.9 (p95 48.5) | 30.8 ± 1.0 | 94.5 ± 2.9 |
 | Time to first token (ms) | 1,566 | 1,550 | — | — |
 
-With `FOUNDRY_ACTQ=1` (D31, off by default), int8 prefill is 484.5 (p95 481.6), decode 48.8
+With `FOUNDRY_ACTQ=1` (D31, off by default; a separate `bench` run, same settings and day), int8 prefill is 484.5 (p95 481.6), decode 48.8
 and time to first token 1,058 ms.
 
 llama.cpp: Homebrew build (backend string `BLAS,MTL`), official Qwen2.5-0.5B-Instruct
